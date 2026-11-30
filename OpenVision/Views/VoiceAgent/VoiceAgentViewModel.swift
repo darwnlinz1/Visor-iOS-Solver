@@ -10,6 +10,7 @@
 import Photos
 import UIKit
 import ImageIO
+import CryptoKit
 import SwiftUI
 import Speech
 import AVFoundation
@@ -483,12 +484,12 @@ enum PhotoPayload {
     }
 
     static func fingerprint(_ data: Data) -> Int {
-        var hasher = Hasher()
-        hasher.combine(data.count)
-        // Hash full bytes (SipHash over ~300 KB takes <0.1 ms) so two exam pages with identical
-        // JPEG headers and white margins can never collide as duplicates.
-        hasher.combine(data)
-        return hasher.finalize()
+        // NOTE: Foundation's `Data.hash(into:)` only inspects the first ~80 bytes (identical JPEG headers!).
+        // Hardware-accelerated SHA-256 hashes all bytes in <0.1 ms with zero false duplicate collisions.
+        let digest = SHA256.hash(data: data)
+        return digest.withUnsafeBytes { raw in
+            raw.load(as: Int.self)
+        }
     }
 }
 
