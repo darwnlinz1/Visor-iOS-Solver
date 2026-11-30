@@ -72,4 +72,11 @@ final class TextChunkingTests: XCTestCase {
         XCTAssertEqual(TextChunking.sentences("no terminator here"),
                        ["no terminator here"])
     }
+
+    func testSentencesDoesNotSplitInsideDollarMathSpans() {
+        XCTAssertEqual(TextChunking.sentences("Ta có $x = 2.5$. Vậy $y = 1$."),
+                       ["Ta có $x = 2.5$.", "Vậy $y = 1$."])
+        XCTAssertEqual(TextChunking.sentences("Đặt $f(x) = 1. 2$ rồi tính."),
+                       ["Đặt $f(x) = 1. 2$ rồi tính."])
+    }
 }

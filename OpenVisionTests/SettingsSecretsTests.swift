@@ -47,15 +47,24 @@ final class SettingsSecretsTests: XCTestCase {
         XCTAssertEqual(merged.unreadable, ["geminiAPIKey"], "so a save can't delete the stored key")
     }
 
-    /// A settings.json from before the clean-up (other backends, Kokoro, telemetry) still loads.
+    /// A settings.json from before the clean-up (or with unknown future enum strings, N18) still loads safely.
     func testOlderSettingsFilesStillDecode() throws {
-        let old = #"{"aiBackend":"local_gemma","ttsEngine":"kokoro","telemetryURL":"http://x","wakeWord":"Hey Vision","showTranscripts":false}"#
+        let old = #"{"aiBackend":"local_gemma","ttsEngine":"kokoro","telemetryURL":"http://x","wakeWord":"Hey Vision","showTranscripts":false,"usageMode":"future_mode_v99","shortPressAction":"future_action_v99","statusCueMode":"unknown_mode","photoUploadProfile":"unknown_profile"}"#
         let defaults = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AppSettings())) as? [String: Any] ?? [:]
         let onDisk = try JSONSerialization.jsonObject(with: Data(old.utf8)) as? [String: Any] ?? [:]
         let merged = defaults.merging(onDisk) { _, disk in disk }
         let settings = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: merged))
         XCTAssertEqual(settings.wakeWord, "Hey Vision")
         XCTAssertFalse(settings.showTranscripts)
+        XCTAssertEqual(settings.usageMode, .study, "unknown enum value falls back safely (N18)")
+        XCTAssertEqual(settings.shortPressAction, .capture, "unknown button action falls back safely (N18)")
+        XCTAssertEqual(settings.resolvedStatusCueMode, .full)
+        XCTAssertEqual(settings.resolvedUploadProfile, .fastDocument)
+        XCTAssertFalse(settings.fullResolutionPhotos, "v3 defaults to fast stream still")
+        XCTAssertTrue(settings.buttonFirstA2DPMode)
+        XCTAssertTrue(settings.glassesOnlyPlayback)
+        XCTAssertTrue(settings.keepSessionAliveInBackground)
+        XCTAssertTrue(settings.perPhotoCleanContext)
     }
 
     func testKeychainRoundTrip() {
