@@ -485,8 +485,9 @@ enum PhotoPayload {
     static func fingerprint(_ data: Data) -> Int {
         var hasher = Hasher()
         hasher.combine(data.count)
-        hasher.combine(data.prefix(256))
-        hasher.combine(data.suffix(256))
+        // Hash full bytes (SipHash over ~300 KB takes <0.1 ms) so two exam pages with identical
+        // JPEG headers and white margins can never collide as duplicates.
+        hasher.combine(data)
         return hasher.finalize()
     }
 }

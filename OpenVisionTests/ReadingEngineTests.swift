@@ -72,7 +72,12 @@ final class ReadingEngineTests: XCTestCase {
         _ = machine.start(plan: plan)
         XCTAssertEqual(machine.state, .reading)
 
-        let afterL1 = machine.utteranceFinished()
+        // L1 has 2 spoken pieces when readLineNumbers is true ("Dòng 1." then "Bước một.").
+        // Finish all pieces of L1 until dictation pauses after the segment.
+        var afterL1: [ReadingEffect] = []
+        for _ in 0..<5 where machine.state == .reading {
+            afterL1 = machine.utteranceFinished()
+        }
         XCTAssertEqual(machine.state, .waitingForNext)
         XCTAssertTrue(afterL1.contains(.startAutoContinueTimer(seconds: 5.0)))
 

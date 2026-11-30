@@ -233,7 +233,8 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     static func cleanSpokenAudio(_ text: String) -> String {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
-        s = s.replacingOccurrences(of: #"\*{1,3}([^*]+)\*{1,3}"#, with: "$1", options: .regularExpression)
+        // Only strip **bold** / ***bold-italic*** markers; NEVER strip single '*' between operands like "2*3*4" (N4).
+        s = s.replacingOccurrences(of: #"\*{2,3}([^*]+)\*{2,3}"#, with: "$1", options: .regularExpression)
         s = s.replacingOccurrences(of: #"`{1,3}([^`]*)`{1,3}"#, with: "$1", options: .regularExpression)
         s = s.replacingOccurrences(of: #"#{1,6}\s*"#, with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: #"[\$\{\}\\\^_]"#, with: " ", options: .regularExpression)

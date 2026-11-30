@@ -124,9 +124,11 @@ final class StabilityEnduranceTests: XCTestCase {
         let started = Date()
 
         for turn in 1...60 {
-            // Distinct synthetic JPEG per turn so dedup saves all 60 distinct photos externally.
-            let img = try XCTUnwrap(BlueprintSolverTests.jpeg(width: 600 + turn * 2, height: 400 + turn))
-            manager.addUserMessage("Câu \(turn): giải giúp mình", photoData: img)
+            // Distinct synthetic JPEG per turn (unique content bytes) so all 60 photos are saved externally.
+            let base = try XCTUnwrap(BlueprintSolverTests.jpeg(width: 600 + turn * 2, height: 400 + turn))
+            var unique = base
+            unique.append(contentsOf: "TURN_\(turn)_UNIQUE".utf8)
+            manager.addUserMessage("Câu \(turn): giải giúp mình", photoData: unique)
             let record = ReadingRecord(
                 languageCode: "vi",
                 answerType: .mcq,
