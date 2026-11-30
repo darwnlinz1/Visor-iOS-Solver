@@ -1,202 +1,489 @@
 // OpenVision - VoiceAgentView.swift
-// Beautiful main voice conversation UI with glassmorphism design.
-//
-// MVVM: this view only renders state and forwards interactions — every piece of orchestration
-// (session lifecycle, command routing, live video, TTS streaming) lives in VoiceAgentViewModel.
+// Live ("Trực tiếp") screen for OpenVision v3.0:
+// - Status chips: Glasses (+ battery/thermal), Audio Output route, Background KeepAlive toggle, Gemini, Photo countdown.
+// - Real-time 5-step `LiveActivityCard` (Chụp -> Gửi ảnh -> Phân tích -> Phản hồi -> Đọc kính).
+// - Full structured conversation feed (`SegmentCardView` + `MathPrettyText`), `PlaybackBar`, and composer bar.
 
 import SwiftUI
 
 struct VoiceAgentView: View {
-    // MARK: - Environment
-
     @EnvironmentObject var settingsManager: SettingsManager
     @EnvironmentObject var glassesManager: GlassesManager
+    @EnvironmentObject var conversationManager: ConversationManager
+    @Environment(\.scenePhase) private var scenePhase
 
-    // MARK: - ViewModel
+    @Binding var selectedTab: MainTabView.Tab
 
     @StateObject private var viewModel = VoiceAgentViewModel()
-
-    // MARK: - Observed services
-    // Only the services whose @Published state the body reacts to directly. They are the same
-    // singletons the ViewModel drives — observed here purely so onChange fires.
-
     @StateObject private var voiceCommandService = VoiceCommandService.shared
     @StateObject private var ttsService = TTSService.shared
-    @StateObject private var photoScanner = RecentPhotoScanner.shared
+    @StateObject private var readingEngine = ReadingEngine.shared
+    @StateObject private var keepAlive = SessionBackgroundKeepAlive.shared
 
-    /// The solution open in the sheet — frozen when opened, so a new question doesn't blank it.
-    @State private var openSolution: SolutionItem?
-
-    /// Typed prompt input for keyboard composer ("nhập prompt")
     @State private var typedPrompt: String = ""
+    @State private var zoomedPhoto: IdentifiableImage?
     @FocusState private var isPromptFocused: Bool
 
-    // MARK: - Body
+    init(selectedTab: Binding<MainTabView.Tab> = .constant(.live)) {
+        _selectedTab = selectedTab
+    }
 
     var body: some View {
         ZStack {
-            // Beautiful animated background
             AnimatedBackground()
 
-            // Particle effects
-            ParticleEffect(particleCount: 30)
-                .opacity(0.5)
-
-            // Main content — the orb stays vertically centered and STABLE.
             VStack(spacing: 0) {
-                topBar
-                    .padding(.top, 8)
-                Spacer()
-                centerContent
-                Spacer()
+                topStatusStrip
+                    .padding(.top, 6)
 
-                // Bottom prompt composer bar ("nhập prompt")
+                if settingsManager.settings.debugOverlay {
+                    liveDebugOverlay
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                }
+
+                if let pending = viewModel.pendingUndeliveredPlan {
+                    pendingDeliveryBanner(pending)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                }
+
+                if let activity = viewModel.liveActivity {
+                    LiveActivityCard(
+                        activity: activity,
+                        outputLabel: viewModel.currentOutputLabel,
+                        turnStartedAt: viewModel.thinkingStartedAt
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if settingsManager.settings.hideTextSpeakOnly {
+                    speakOnlyCenter
+                } else {
+                    liveFeedArea
+                }
+
+                if readingEngine.plan != nil {
+                    PlaybackBar(engine: readingEngine, settingsManager: settingsManager)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 promptComposerBar
                     .padding(.bottom, 8)
             }
 
-            // Transcript floats above composer; appears immediately when a photo is attached or text flows.
-            if settingsManager.settings.showTranscripts
-                && (!viewModel.userTranscript.isEmpty || !viewModel.aiTranscript.isEmpty || viewModel.currentTranscriptPhotoData != nil || viewModel.agentState == .thinking) {
-                VStack(spacing: 8) {
-                    Spacer()
-
-                    // Visor parity: Status indicator while waiting for high-resolution photo transfer
-                    if let status = viewModel.statusMessage {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .progressViewStyle(CircularProgressViewStyle(tint: Theme.accent))
-                                .scaleEffect(0.8)
-                            Text(status)
-                                .font(.caption.bold())
-                                .foregroundColor(.white)
-                        }
+            if let status = viewModel.statusMessage {
+                VStack {
+                    Text(status)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(
-                            Capsule()
-                                .fill(Color.black.opacity(0.75))
-                                .overlay(Capsule().stroke(Theme.accent.opacity(0.6), lineWidth: 1))
-                        )
-                        .transition(.scale.combined(with: .opacity))
-                    }
-
-                    transcriptArea
-                        .padding(.bottom, 68)
+                        .background(Capsule().fill(Color.black.opacity(0.85)).overlay(Capsule().stroke(Theme.accent.opacity(0.6), lineWidth: 1)))
+                        .padding(.top, 56)
+                    Spacer()
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.opacity)
             }
 
-            // Error overlay
             if let error = viewModel.errorMessage {
                 errorOverlay(error)
             }
         }
-        // Animate the state text and the transcript's appear/disappear only — NOT every streamed
-        // token (the old .spring on userTranscript/aiTranscript sprang the whole view and jostled
-        // the orb on every word).
-        .animation(.easeInOut(duration: 0.3), value: viewModel.agentState)
-        .animation(.easeInOut(duration: 0.35), value: viewModel.userTranscript.isEmpty)
-        .animation(.easeInOut(duration: 0.35), value: viewModel.aiTranscript.isEmpty)
-        // Attached to the root (not the transcript, which comes and goes) so the solution stays
-        // open after the session ends.
-        .sheet(item: $openSolution) { item in
-            SolutionSheet(markdown: item.markdown)
+        .animation(.easeInOut(duration: 0.25), value: viewModel.liveActivity != nil)
+        .animation(.easeInOut(duration: 0.25), value: readingEngine.plan != nil)
+        .sheet(item: $zoomedPhoto) { item in
+            ZoomablePhotoSheet(image: item.image)
         }
         .onAppear { viewModel.onAppear() }
         .onDisappear { viewModel.onDisappear() }
-        .task {
-            await viewModel.requestSpeechAuthorization()
-        }
-        // Observe TTS state changes
-        .onChange(of: ttsService.isSpeaking) { _, isSpeaking in
-            viewModel.ttsSpeakingChanged(isSpeaking)
-        }
-        // Control thinking sound based on agent state
-        .onChange(of: viewModel.agentState) { _, newState in
-            viewModel.agentStateChanged(newState)
-        }
-        // Observe VoiceCommandService state changes
-        .onChange(of: voiceCommandService.state) { _, newState in
-            viewModel.voiceStateChanged(newState)
-        }
+        .task { await viewModel.requestSpeechAuthorization() }
+        .onChange(of: scenePhase) { _, phase in viewModel.handleScenePhaseChanged(phase) }
+        .onChange(of: ttsService.isSpeaking) { _, isSpeaking in viewModel.ttsSpeakingChanged(isSpeaking) }
+        .onChange(of: viewModel.agentState) { _, newState in viewModel.agentStateChanged(newState) }
+        .onChange(of: voiceCommandService.state) { _, newState in viewModel.voiceStateChanged(newState) }
     }
 
-    // MARK: - Top Bar
+    // MARK: - Top Status Strip
 
-    private var topBar: some View {
-        HStack {
-            StatusPill(
-                status: settingsManager.settings.backendDisplayName,
-                color: viewModel.agentState == .idle ? Theme.inactive : Theme.success,
-                isConnected: viewModel.agentState != .idle && viewModel.agentState != .connecting
-            )
-
-            Spacer()
-
-            // Transient "Saved to Photos" / failure status after a recording finishes.
-            if let status = viewModel.recordingStatus {
-                Text(status)
-                    .font(.caption.bold())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(.black.opacity(0.55)))
-                    .transition(.opacity)
-            }
-
-            // POV recording toggle (glasses video + as-heard audio → Photos).
-            if glassesManager.isRegistered {
-                Button {
-                    viewModel.toggleRecording()
-                } label: {
-                    Image(systemName: viewModel.isRecording ? "stop.circle.fill" : "record.circle")
-                        .font(.title2)
-                        .foregroundColor(viewModel.isRecording ? Theme.danger : Theme.textPrimary)
-                        .padding(.horizontal, 4)
-                }
-                .accessibilityLabel(viewModel.isRecording ? "Stop recording" : "Record point of view")
-            }
-
-            // Photo readiness: the glasses photo the next question will use (temple shutter →
-            // Camera Roll, or the SDK camera). Tap to take one with the glasses camera.
-            Button {
-                Task { await viewModel.snapPhotoFromGlasses() }
-            } label: {
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    photoBadge(now: timeline.date)
-                }
-            }
-            .accessibilityLabel("Chụp ảnh bằng kính")
-
-            // Glasses status
+    private var topStatusStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                Image(systemName: "eyeglasses")
-                    .foregroundColor(glassesManager.isRegistered ? Theme.success : Theme.inactive)
-
-                if glassesManager.isStreaming {
-                    Circle()
-                        .fill(Theme.danger)
-                        .frame(width: 8, height: 8)
+                StatusChip(
+                    icon: "eyeglasses",
+                    label: glassesChipLabel,
+                    tint: glassesChipColor,
+                    isEmphasized: glassesManager.isButtonLinkActive
+                ) {
+                    selectedTab = .settings
                 }
+
+                StatusChip(
+                    icon: AudioSessionManager.shared.currentDeliveryTarget.isBluetooth ? "headphones" : "speaker.wave.2.fill",
+                    label: viewModel.currentOutputLabel,
+                    tint: AudioSessionManager.shared.currentDeliveryTarget.isBluetooth ? Theme.success : Theme.warning,
+                    isEmphasized: AudioSessionManager.shared.currentDeliveryTarget.isBluetooth
+                ) {
+                    selectedTab = .settings
+                }
+
+                StatusChip(
+                    icon: keepAlive.isRunning ? "lock.open.fill" : "lock.fill",
+                    label: keepAlive.isRunning ? "Giữ nền: Bật" : "Giữ nền: Tắt",
+                    tint: keepAlive.isRunning ? Theme.accent : Theme.inactive,
+                    isEmphasized: keepAlive.isRunning
+                ) {
+                    viewModel.toggleBackgroundKeepAliveSession()
+                }
+
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    photoChip(now: ctx.date)
+                }
+
+                StatusChip(
+                    icon: "sparkles",
+                    label: settingsManager.settings.isGeminiConfigured
+                        ? "\(GeminiLiveService.parseKeys(settingsManager.settings.geminiAPIKey).count) key"
+                        : "Chưa có key",
+                    tint: settingsManager.settings.isGeminiConfigured ? Theme.accent : Theme.warning
+                ) {
+                    selectedTab = .settings
+                }
+
+                if glassesManager.isRegistered {
+                    Button {
+                        viewModel.toggleRecording()
+                    } label: {
+                        Image(systemName: viewModel.isRecording ? "stop.circle.fill" : "record.circle")
+                            .font(.title3)
+                            .foregroundColor(viewModel.isRecording ? Theme.danger : Theme.textSecondary)
+                            .padding(.horizontal, 4)
+                    }
+                    .accessibilityLabel(viewModel.isRecording ? "Dừng ghi hình" : "Ghi hình góc nhìn kính")
+                }
+
+                Button {
+                    HapticFeedback.light()
+                    viewModel.startNewConversation()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(Theme.textSecondary)
+                        .padding(6)
+                        .background(Circle().fill(Theme.bgElevated))
+                }
+                .accessibilityLabel("Cuộc hội thoại mới")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(
-                        Capsule()
-                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                    )
-            )
         }
-        .padding(.horizontal)
     }
 
-    // MARK: - Center Content
+    private var glassesChipLabel: String {
+        if glassesManager.sdkUnavailableReason != nil { return "SDK kính lỗi" }
+        if !glassesManager.isRegistered { return "Chưa đăng ký" }
+        if glassesManager.connectedDevice == nil { return "Chờ kính…" }
+        if let health = glassesManager.deviceHealth.summaryChipText {
+            return "Kính · \(health)"
+        }
+        return glassesManager.isButtonLinkActive ? "Kính: Sẵn sàng" : glassesManager.buttonLinkStatus
+    }
 
-    /// Map the agent state to the orb's visual mode.
+    private var glassesChipColor: Color {
+        if glassesManager.sdkUnavailableReason != nil { return Theme.danger }
+        if glassesManager.deviceHealth.thermal >= .severe { return Theme.danger }
+        if glassesManager.isButtonLinkActive { return Theme.success }
+        if glassesManager.connectedDevice != nil { return Theme.warning }
+        return Theme.inactive
+    }
+
+    @ViewBuilder
+    private func photoChip(now: Date) -> some View {
+        let contextRemaining = viewModel.activePhotoContext.map { $0.isFresh(at: now) ? $0.remainingSeconds(at: now) : 0 } ?? 0
+        let ready = contextRemaining > 0
+        StatusChip(
+            icon: ready ? "camera.fill" : "camera",
+            label: ready ? "Ảnh \(contextRemaining)s" : "Chụp kính",
+            tint: ready ? Theme.success : Theme.textSecondary,
+            isEmphasized: ready
+        ) {
+            Task { await viewModel.snapPhotoFromGlasses() }
+        }
+    }
+
+    // MARK: - Pending Buffered Answer Banner
+
+    private func pendingDeliveryBanner(_ plan: ReadingPlan) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.slash.fill")
+                .foregroundColor(Theme.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Đã có đáp án (\(plan.segments.count) mục) — chờ loa kính")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(Theme.textPrimary)
+                Text("Kết nối lại Bluetooth kính hoặc bấm nút để đọc ngay.")
+                    .font(.caption2)
+                    .foregroundColor(Theme.textSecondary)
+            }
+            Spacer()
+            Button("Đọc ngay") {
+                viewModel.replayFromHistory(plan.record)
+            }
+            .font(.caption.weight(.bold))
+            .foregroundColor(.black.opacity(0.9))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Theme.buttonGradient))
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
+                .fill(Theme.warning.opacity(0.14))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous).stroke(Theme.warning.opacity(0.55), lineWidth: 1))
+        )
+    }
+
+    // MARK: - Live Feed / Empty State
+
+    private var currentTurns: [LiveTurn] {
+        let messages = conversationManager.currentConversation?.messages ?? []
+        return LiveTurnGrouper.turns(
+            from: messages,
+            pendingUserText: viewModel.userTranscript,
+            pendingPhotoData: viewModel.currentTranscriptPhotoData,
+            activePlan: viewModel.activePlan,
+            isThinking: viewModel.agentState == .thinking,
+            photoResolver: { conversationManager.photoData(for: $0) }
+        )
+    }
+
+    private var liveFeedArea: some View {
+        let turns = currentTurns
+        return Group {
+            if turns.isEmpty && viewModel.currentTranscriptPhotoData == nil {
+                emptyOnboardingChecklist
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if turns.isEmpty, let attached = viewModel.currentTranscriptPhotoData, let img = UIImage(data: attached) {
+                                attachedPhotoPreview(img)
+                            }
+
+                            ForEach(turns) { turn in
+                                turnView(turn)
+                                    .id(turn.id)
+                            }
+
+                            Color.clear.frame(height: 12).id("feed-bottom")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                    .onChange(of: turns.count) { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("feed-bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: readingEngine.currentSegmentIndex) { _, idx in
+                        if let activePlan = viewModel.activePlan,
+                           activePlan.segments.indices.contains(idx) {
+                            let segID = activePlan.segments[idx].id
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                proxy.scrollTo("active-seg-\(segID)", anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func turnView(_ turn: LiveTurn) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !turn.userText.isEmpty || turn.photoData != nil {
+                HStack {
+                    Spacer(minLength: 40)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if let data = turn.photoData, let img = UIImage(data: data) {
+                            Button {
+                                zoomedPhoto = IdentifiableImage(image: img)
+                            } label: {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 170, height: 120)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.accent.opacity(0.45), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if !turn.userText.isEmpty {
+                            Text(turn.userText)
+                                .font(.callout)
+                                .foregroundColor(.black.opacity(0.92))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.buttonGradient))
+                        }
+                    }
+                }
+            }
+
+            if let record = turn.readingRecord, !record.segments.isEmpty {
+                let isCurrentPlan = readingEngine.plan?.record == record
+                SegmentCardView(
+                    record: record,
+                    cardID: isCurrentPlan ? "active-" : "\(turn.id.uuidString)-",
+                    activeSegmentIndex: isCurrentPlan ? readingEngine.currentSegmentIndex : nil,
+                    activeSpokenPiece: isCurrentPlan ? readingEngine.currentPieceText : nil,
+                    activeWordRange: isCurrentPlan ? readingEngine.currentWordRange : nil,
+                    isReadingActive: isCurrentPlan && readingEngine.state == .reading,
+                    onSelectSegment: { idx in
+                        if isCurrentPlan {
+                            readingEngine.jump(to: idx)
+                        } else {
+                            readingEngine.replay(record: record, startingAt: idx)
+                        }
+                    },
+                    onReplay: { viewModel.replayFromHistory(record) }
+                )
+            } else if let text = turn.assistantText, !text.isEmpty {
+                Text(MathPrettyText.format(text))
+                    .font(.callout)
+                    .foregroundColor(Theme.textPrimary)
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.bgCard))
+            } else if turn.isActiveTurn {
+                TypingIndicator()
+            }
+        }
+    }
+
+    private func attachedPhotoPreview(_ img: UIImage) -> some View {
+        HStack {
+            Spacer()
+            VStack(alignment: .trailing, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle().fill(Theme.success).frame(width: 8, height: 8)
+                    Text("ẢNH TỪ KÍNH ĐÃ SẴN SÀNG")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(Theme.accent)
+                    Button { viewModel.detachPhoto() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(Theme.textSecondary)
+                    }
+                }
+                Button { zoomedPhoto = IdentifiableImage(image: img) } label: {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 180, height: 130)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.accent, lineWidth: 1.5))
+                }
+                .buttonStyle(.plain)
+                Text("Gõ hoặc nói câu hỏi cho ảnh này…")
+                    .font(.caption2)
+                    .foregroundColor(Theme.textSecondary)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.bgCard))
+        }
+    }
+
+    private var emptyOnboardingChecklist: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                SwirlOrb(mode: orbMode, size: 150)
+                    .onTapGesture { viewModel.toggleSession() }
+                    .padding(.top, 16)
+
+                VStack(spacing: 6) {
+                    Text(viewModel.agentState.displayText)
+                        .font(.headline)
+                        .foregroundColor(Theme.textPrimary)
+                    Text(settingsManager.settings.buttonFirstA2DPMode && settingsManager.settings.usageMode == .study
+                         ? "Chế độ Nút kính A2DP siêu ổn định: bấm 1 lần trên kính để chụp & giải, bấm 2 lần để đọc lại."
+                         : "Bấm nút chụp trên kính, nói \"\(settingsManager.settings.wakeWord)\" hoặc gõ câu hỏi bên dưới.")
+                        .font(.caption)
+                        .foregroundColor(Theme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    checklistRow(
+                        ok: settingsManager.settings.isGeminiConfigured,
+                        title: "API key Gemini",
+                        detail: settingsManager.settings.isGeminiConfigured ? "Đã cấu hình" : "Chưa có key — chạm để dán"
+                    )
+                    checklistRow(
+                        ok: glassesManager.isRegistered && glassesManager.connectedDevice != nil,
+                        title: "Kính Ray-Ban Meta",
+                        detail: glassesManager.isButtonLinkActive ? "Nút chụp đã sẵn sàng" : glassesManager.buttonLinkStatus
+                    )
+                    checklistRow(
+                        ok: AudioSessionManager.shared.currentDeliveryTarget.isBluetooth,
+                        title: "Loa kính Bluetooth",
+                        detail: "Đầu ra hiện tại: \(viewModel.currentOutputLabel)"
+                    )
+                }
+                .padding(14)
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                        .fill(Theme.bgCard.opacity(0.9))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).stroke(Theme.bgElevatedStroke, lineWidth: 1))
+                )
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func checklistRow(ok: Bool, title: String, detail: String) -> some View {
+        Button {
+            selectedTab = .settings
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundColor(ok ? Theme.success : Theme.warning)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(Theme.textPrimary)
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundColor(Theme.textSecondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundColor(Theme.textSecondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var speakOnlyCenter: some View {
+        VStack(spacing: 20) {
+            Spacer()
+            SwirlOrb(mode: orbMode, size: 220)
+                .onTapGesture { viewModel.toggleSession() }
+            Text(viewModel.agentState.displayText)
+                .font(.title3.weight(.semibold))
+                .foregroundColor(Theme.textPrimary)
+            Text("Chế độ ẩn chữ, chỉ nghe đang bật")
+                .font(.caption)
+                .foregroundColor(Theme.textSecondary)
+            Spacer()
+        }
+    }
+
     private var orbMode: SwirlOrb.Mode {
         switch viewModel.agentState {
         case .listening: return .listening
@@ -206,122 +493,73 @@ struct VoiceAgentView: View {
         }
     }
 
-    private var centerContent: some View {
-        VStack(spacing: 28) {
-            // Heading / status prompt
-            Group {
-                if viewModel.agentState == .idle && settingsManager.settings.wakeWordEnabled {
-                    VStack(spacing: 8) {
-                        Text("Hỏi gì cũng được")
-                            .font(.system(size: 30, weight: .bold, design: .rounded))
-                            .foregroundColor(Theme.heading)
-                        if viewModel.isVoiceReady {
-                            Text("Bấm nút chụp trên kính, rồi nói \"\(settingsManager.settings.wakeWord)\" + câu hỏi")
-                                .font(.subheadline)
-                                .foregroundColor(Theme.textSecondary)
-                        } else {
-                            HStack(spacing: 8) {
-                                ProgressView().tint(Theme.accent).scaleEffect(0.8)
-                                Text("Đang khởi động giọng nói…")
-                                    .font(.subheadline)
-                                    .foregroundColor(Theme.textSecondary)
-                            }
-                        }
-                    }
-                }
-            }
-            .transition(.opacity)
+    // MARK: - Debug Overlay
 
-            // The assistant identity: swirling emerald orb (tap to start/stop a session)
-            SwirlOrb(mode: orbMode, size: 250)
-                .onTapGesture { viewModel.toggleSession() }
-
-            // Status text
-            Text(viewModel.agentState.displayText)
-                .font(.title3)
-                .fontWeight(.medium)
-                .foregroundColor(Theme.textPrimary)
+    private var liveDebugOverlay: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Agent: \(String(describing: viewModel.agentState)) | Voice: \(String(describing: voiceCommandService.state)) | Read: \(String(describing: readingEngine.state))")
+            Text("Out: \(viewModel.currentOutputLabel) | KeepAlive: \(keepAlive.isRunning ? "ON" : "OFF") | TTS rebuilds: \(ttsService.synthesizerRebuildCount)")
+            Text("BT: \(glassesManager.buttonLinkStatus) | Thermal: \(glassesManager.deviceHealth.thermal.displayLabel) | Bat: \(glassesManager.deviceHealth.batteryPercent.map { "\($0)%" } ?? "?")")
         }
-    }
-
-    // MARK: - Transcript Area
-
-    // Bubbles float directly over the background (no outer card box — the old GlassCard wrapper
-    // was a mostly-empty gray slab).
-    private var transcriptArea: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TranscriptView(
-                userText: viewModel.userTranscript,
-                aiText: viewModel.aiTranscript,
-                isAIStreaming: viewModel.agentState == .speaking,
-                userPhotoData: viewModel.currentTranscriptPhotoData,
-                onDetachPhoto: { viewModel.detachPhoto() }
-            )
-            if let solution = viewModel.latestSolution {
-                SolutionButton { openSolution = SolutionItem(markdown: solution) }
-                    .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, 20)
-        .animation(.easeInOut(duration: 0.25), value: viewModel.latestSolution == nil)
+        .font(.caption2.monospaced())
+        .foregroundColor(Theme.accentBright)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.75)))
     }
 
     // MARK: - Prompt Composer Bar
 
     private var promptComposerBar: some View {
         HStack(spacing: 10) {
-            // Camera snap button
+            Button {
+                viewModel.toggleSession()
+            } label: {
+                Image(systemName: viewModel.isSessionActive ? "mic.fill" : "mic")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(viewModel.isSessionActive ? .black : Theme.textPrimary)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(viewModel.isSessionActive ? AnyShapeStyle(Theme.buttonGradient) : AnyShapeStyle(Theme.bgElevated)))
+            }
+            .accessibilityLabel(viewModel.isSessionActive ? "Tắt phiên mic" : "Bắt đầu nghe giọng nói")
+
             Button {
                 Task { await viewModel.snapPhotoFromGlasses() }
             } label: {
                 Image(systemName: viewModel.currentTranscriptPhotoData != nil ? "camera.fill" : "camera")
-                    .font(.system(size: 19, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundColor(viewModel.currentTranscriptPhotoData != nil ? Theme.accent : Theme.textPrimary)
-                    .frame(width: 38, height: 38)
-                    .background(Circle().fill(.ultraThinMaterial))
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Theme.bgElevated))
                     .overlay(Circle().stroke(Theme.accent.opacity(viewModel.currentTranscriptPhotoData != nil ? 0.8 : 0.2), lineWidth: 1))
             }
             .accessibilityLabel("Chụp ảnh bằng kính")
 
-            // Text input field for typing prompt
-            TextField("Nhập prompt hoặc đọc qua mic kính...", text: $typedPrompt)
+            TextField("Gõ câu hỏi hoặc bấm nút chụp trên kính…", text: $typedPrompt)
                 .font(.subheadline)
                 .foregroundColor(Theme.textPrimary)
                 .focused($isPromptFocused)
                 .submitLabel(.send)
-                .onSubmit {
-                    submitPrompt()
-                }
+                .onSubmit { submitPrompt() }
 
-            // Send button or mic listening indicator
             if !typedPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Button {
-                    submitPrompt()
-                } label: {
+                Button { submitPrompt() } label: {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 30))
+                        .font(.system(size: 28))
                         .foregroundColor(Theme.accent)
                 }
-                .transition(.scale.combined(with: .opacity))
-            } else if viewModel.agentState == .listening {
-                Image(systemName: "waveform")
-                    .font(.system(size: 18))
-                    .foregroundColor(Theme.accent)
-                    .padding(.horizontal, 6)
+                .accessibilityLabel("Gửi câu hỏi")
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
                 .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                )
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 1))
                 .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
         )
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
     }
 
     private func submitPrompt() {
@@ -332,82 +570,62 @@ struct VoiceAgentView: View {
         viewModel.sendTypedCommand(text)
     }
 
-    // MARK: - Photo badge
-
-    /// The photo the next question will use: a thumbnail and how long ago it was taken, or a plain
-    /// camera when there is none. Green while it is still within the 120 s window.
-    @ViewBuilder
-    private func photoBadge(now: Date) -> some View {
-        let contextAge = viewModel.activePhotoContext.map { now.timeIntervalSince($0.timestamp) }
-        let libraryAge = photoScanner.latestPhotoDate.map { now.timeIntervalSince($0) }
-        let age = [contextAge, libraryAge].compactMap { $0 }.filter { $0 >= 0 }.min()
-        let ready = (age ?? .infinity) < SolverIntent.recentPhotoWindow
-            && (viewModel.activePhotoContext?.isFresh(at: now) ?? true)
-        HStack(spacing: 6) {
-            if ready, let thumbnail = photoScanner.latestThumbnail, libraryAge == age {
-                Image(uiImage: thumbnail)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 22, height: 22)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            } else {
-                Image(systemName: ready ? "camera.fill" : "camera")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(ready ? Theme.success : Theme.textPrimary)
-            }
-            if ready, let age {
-                Text("\(Int(age))s")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundColor(Theme.success)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            Capsule()
-                .fill(.ultraThinMaterial)
-                .overlay(Capsule().stroke(ready ? Theme.success.opacity(0.6) : Theme.bgElevatedStroke, lineWidth: 1))
-        )
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(ready ? "Có ảnh từ kính, chụp \(Int(age ?? 0)) giây trước" : "Chưa có ảnh")
-    }
-
-    // MARK: - Error Overlay
-
     private func errorOverlay(_ message: String) -> some View {
         VStack {
             Spacer()
-
             HStack {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundColor(Theme.warning)
-
                 Text(message)
                     .font(.subheadline)
                     .foregroundColor(.white)
-
                 Spacer()
-
-                Button {
-                    viewModel.errorMessage = nil
-                } label: {
+                Button { viewModel.errorMessage = nil } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(.white.opacity(0.6))
+                        .foregroundColor(.white.opacity(0.7))
                 }
             }
             .padding()
             .background(
                 RoundedRectangle(cornerRadius: 16)
-                    .fill(Theme.danger.opacity(0.8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(Color.white.opacity(0.2), lineWidth: 1)
-                    )
+                    .fill(Theme.danger.opacity(0.88))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.2), lineWidth: 1))
             )
             .padding(.horizontal)
-            .padding(.bottom, 150)
+            .padding(.bottom, 120)
         }
         .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}
+
+private struct IdentifiableImage: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+private struct ZoomablePhotoSheet: View {
+    let image: UIImage
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .padding()
+            }
+            .navigationTitle("Ảnh đã chụp")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { dismiss() }
+                        .foregroundColor(Theme.accent)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -415,5 +633,6 @@ struct VoiceAgentView: View {
     VoiceAgentView()
         .environmentObject(SettingsManager.shared)
         .environmentObject(GlassesManager.shared)
+        .environmentObject(ConversationManager.shared)
         .preferredColorScheme(.dark)
 }

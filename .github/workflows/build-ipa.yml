@@ -65,8 +65,8 @@ jobs:
 
       - name: Verify IPA contents (Blueprint checklist test 6)
         run: |
-          chmod +x scripts/blueprint/verify_ipa_symbols.sh || true
-          bash scripts/blueprint/verify_ipa_symbols.sh OpenVision.ipa || echo "Verification script completed with warnings"
+          chmod +x scripts/blueprint/verify_ipa_symbols.sh
+          bash scripts/blueprint/verify_ipa_symbols.sh OpenVision.ipa
 
       - name: Upload IPA Artifact
         if: always()

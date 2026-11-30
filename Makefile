@@ -45,7 +45,7 @@ check-config:
 		echo "Please copy Config.xcconfig.example to Config.xcconfig and fill in your values"; \
 		exit 1; \
 	fi
-	@if grep -q "XXXXXXXXXX" Config.xcconfig; then \
+	@if grep -qE "YOUR_TEAM_ID|YOUR_META_APP_ID|XXXXXXXXXX" Config.xcconfig; then \
 		echo "⚠️  Warning: Config.xcconfig still has placeholder values"; \
 		echo "Please edit Config.xcconfig with your Development Team ID and Meta App ID"; \
 	fi
@@ -58,11 +58,11 @@ open:
 		echo "❌ Project not found. Run 'make setup' first."; \
 	fi
 
-# Clean generated files
+# Clean build artifacts (keeps committed OpenVision.xcodeproj intact — use scripts/pbxproj_files.py to edit it)
 clean:
-	@rm -rf OpenVision.xcodeproj
 	@rm -rf .build
 	@rm -rf DerivedData
+	@rm -rf DerivedData-sim
 	@echo "✅ Cleaned!"
 
 # Format code (requires swiftformat)
