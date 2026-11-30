@@ -56,11 +56,6 @@ targets:
       - path: OpenVision/Resources
         excludes:
           - "**/*.plist"
-          - "SolutionRenderer/**"
-      # Offline KaTeX + marked for the DISPLAY channel. A FOLDER reference keeps fonts/ next to
-      # katex.min.css (a flattened copy would break the relative font URLs).
-      - path: OpenVision/Resources/SolutionRenderer
-        type: folder
     settings:
       base:
         INFOPLIST_FILE: OpenVision/Resources/Info.plist
@@ -104,7 +99,9 @@ packages:
     # 0.9.0 -> 1.0.1: adds MWDATInputs (capture-button events) and camera.photo (standalone
     # full-resolution stills). Breaking renames (StreamError thermal/power cases, removed
     # Wearables.deviceStateStream) don't touch this app. Both new features are experimental.
-    exactVersion: "1.0.1"
+    # 1.0.1 -> 1.1.0: adds DeviceSession.pause()/resume(), RegistrationError.unauthorized,
+    # DeviceSessionError.notRegistered, and explicit StreamError thermalHot/batteryLow/peakPowerLimit.
+    exactVersion: "1.1.0"
   # CoreML Silero VAD (Apache 2.0). Gives us ACOUSTIC end-of-speech detection: the endpoint
   # countdown can start when the mic actually goes quiet instead of when SFSpeechRecognizer stops
   # emitting partials (which it does in bursts with ~1s gaps mid-sentence, so transcript timing

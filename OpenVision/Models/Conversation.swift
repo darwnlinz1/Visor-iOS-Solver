@@ -1,5 +1,5 @@
 // OpenVision - Conversation.swift
-// Conversation and message data models
+// Conversation and message data models with v2.1 ReadingRecord and v3.0 external photo storage.
 
 import Foundation
 
@@ -13,7 +13,7 @@ struct Conversation: Identifiable, Codable, Equatable {
 
     init(
         id: UUID = UUID(),
-        title: String = "New Conversation",
+        title: String = "Hội thoại mới",
         messages: [Message] = [],
         createdAt: Date = Date(),
         lastActivityAt: Date = Date()
@@ -25,12 +25,10 @@ struct Conversation: Identifiable, Codable, Equatable {
         self.lastActivityAt = lastActivityAt
     }
 
-    /// Whether this conversation contains any photos
     var hasPhotos: Bool {
         messages.contains { $0.hasPhoto }
     }
 
-    /// Generate a title from the first user message
     mutating func generateTitle() {
         if let firstUserMessage = messages.first(where: { $0.role == .user }) {
             let content = firstUserMessage.content
@@ -42,27 +40,30 @@ struct Conversation: Identifiable, Codable, Equatable {
         }
     }
 
-    /// Add a message to the conversation
     mutating func addMessage(_ message: Message) {
         messages.append(message)
         lastActivityAt = Date()
 
-        // Auto-generate title from first user message
-        if title == "New Conversation" && message.role == .user {
+        if (title == "New Conversation" || title == "Hội thoại mới") && message.role == .user {
             generateTitle()
         }
     }
 }
 
-/// A single message in a conversation
+/// A single message in a conversation.
+/// v3.0 stores history photos as standalone files under `Documents/HistoryPhotos/<photoFilename>`
+/// so `conversations.json` stays tiny (<200 KB even after 100 turns) and never blocks the main thread.
+/// `photoData` stays Optional for backward compatibility with legacy JSON files.
 struct Message: Identifiable, Codable, Equatable {
     let id: UUID
     let role: Role
     let content: String
     let timestamp: Date
     var photoData: Data?
+    var photoFilename: String?
     var toolName: String?
     var toolResult: String?
+    var reading: ReadingRecord?
 
     enum Role: String, Codable {
         case user
@@ -77,36 +78,38 @@ struct Message: Identifiable, Codable, Equatable {
         content: String,
         timestamp: Date = Date(),
         photoData: Data? = nil,
+        photoFilename: String? = nil,
         toolName: String? = nil,
-        toolResult: String? = nil
+        toolResult: String? = nil,
+        reading: ReadingRecord? = nil
     ) {
         self.id = id
         self.role = role
         self.content = content
         self.timestamp = timestamp
         self.photoData = photoData
+        self.photoFilename = photoFilename
         self.toolName = toolName
         self.toolResult = toolResult
+        self.reading = reading
     }
 
-    /// Whether this message includes a photo
     var hasPhoto: Bool {
-        photoData != nil
+        photoFilename != nil || photoData != nil
     }
 
-    /// Whether this message is a tool call
     var isToolCall: Bool {
         toolName != nil
     }
 
     // MARK: - Factory Methods
 
-    static func user(_ content: String, photoData: Data? = nil) -> Message {
-        Message(role: .user, content: content, photoData: photoData)
+    static func user(_ content: String, photoData: Data? = nil, photoFilename: String? = nil) -> Message {
+        Message(role: .user, content: content, photoData: photoData, photoFilename: photoFilename)
     }
 
-    static func assistant(_ content: String) -> Message {
-        Message(role: .assistant, content: content)
+    static func assistant(_ content: String, reading: ReadingRecord? = nil) -> Message {
+        Message(role: .assistant, content: content, reading: reading)
     }
 
     static func system(_ content: String) -> Message {

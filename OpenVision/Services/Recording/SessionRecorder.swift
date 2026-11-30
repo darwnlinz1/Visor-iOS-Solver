@@ -42,6 +42,16 @@ final class SessionRecorder: ObservableObject {
     /// Whether a recording is currently in progress (published on the main thread for the UI).
     @Published private(set) var isRecording = false
 
+    /// Thread-safe mirror for Core Audio render threads and `writerQueue` (fixes P1-7 data race).
+    private let stateLock = NSLock()
+    private var _isRecordingAtomic = false
+    private var _isSharingTapAtomic = false
+
+    private var isRecordingSafe: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isRecordingAtomic }
+        set { stateLock.lock(); _isRecordingAtomic = newValue; stateLock.unlock() }
+    }
+
     /// Called on the main thread after `stop()` finishes, with the saved asset URL (or nil on failure).
     var onFinished: ((URL?) -> Void)?
 
@@ -85,7 +95,10 @@ final class SessionRecorder: ObservableObject {
     // MARK: - Audio capture (shared tap or own engine)
 
     /// True when we are sharing the mic tap from VoiceCommandService to avoid running a conflicting second AVAudioEngine.
-    private var isSharingVoiceCommandTap = false
+    private var isSharingVoiceCommandTap: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isSharingTapAtomic }
+        set { stateLock.lock(); _isSharingTapAtomic = newValue; stateLock.unlock() }
+    }
     private let micConvertLock = NSLock()
     private var micConverter: AVAudioConverter?
     private var micSourceFormat: AVAudioFormat?
@@ -120,7 +133,7 @@ final class SessionRecorder: ObservableObject {
     /// Begin recording. Video frames must then be forwarded via `appendVideoSampleBuffer(_:)`.
     /// The writer is created lazily on the first video frame (once we know the pixel dimensions).
     func start() throws {
-        guard !isRecording else { return }
+        guard !isRecordingSafe else { return }
 
         let dir = FileManager.default.temporaryDirectory
         let name = "OpenVision-\(Int(CMClockGetTime(hostClock).seconds * 1000)).mp4"
@@ -154,6 +167,7 @@ final class SessionRecorder: ObservableObject {
         micConvertLock.unlock()
 
         try startMic()
+        isRecordingSafe = true
 
         if Thread.isMainThread {
             self.isRecording = true
@@ -166,7 +180,8 @@ final class SessionRecorder: ObservableObject {
     /// Stop recording, finalize the file, and save it to Photos. `onFinished` fires on the main
     /// thread with the saved URL (or nil on failure).
     func stop() {
-        guard isRecording else { return }
+        guard isRecordingSafe else { return }
+        isRecordingSafe = false
 
         // Tear the mic down first so no more audio is enqueued.
         if isSharingVoiceCommandTap {
@@ -296,7 +311,7 @@ final class SessionRecorder: ObservableObject {
 
     /// Forward a glasses video frame into the recording. Safe to call from the main actor.
     func appendVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard isRecording else { return }
+        guard isRecordingSafe else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = CMClockGetTime(hostClock)
         writerQueue.async {
@@ -394,7 +409,7 @@ final class SessionRecorder: ObservableObject {
     /// playback engines' mixer taps on their render threads; cheap no-op when not recording.
     /// `when` is the tap's timestamp — used for precise alignment when valid.
     func appendPlaybackAudio(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime?) {
-        guard isRecording, buffer.frameLength > 0 else { return }
+        guard isRecordingSafe, buffer.frameLength > 0 else { return }
 
         // Mixer taps run continuously while their engine runs, emitting silence between replies.
         // Only audible content counts — otherwise "assistant speaking" would span the whole
@@ -533,7 +548,7 @@ final class SessionRecorder: ObservableObject {
     /// Receives live microphone buffers shared from VoiceCommandService to prevent running
     /// a conflicting second AVAudioEngine on bus 0.
     func appendMicAudio(_ buffer: AVAudioPCMBuffer) {
-        guard isRecording, buffer.frameLength > 0 else { return }
+        guard isRecordingSafe, buffer.frameLength > 0 else { return }
         let now = CMClockGetTime(hostClock)
 
         micConvertLock.lock()
@@ -575,7 +590,7 @@ final class SessionRecorder: ObservableObject {
 
     /// Transition to shared VoiceCommandService tap if VoiceCommandService starts while recording.
     func switchToSharedMic() {
-        guard isRecording, !isSharingVoiceCommandTap else { return }
+        guard isRecordingSafe, !isSharingVoiceCommandTap else { return }
         isSharingVoiceCommandTap = true
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -639,7 +654,7 @@ final class SessionRecorder: ObservableObject {
     }
 
     private func restartMicAfterConfigChange() {
-        guard isRecording, !isSharingVoiceCommandTap else { return }
+        guard isRecordingSafe, !isSharingVoiceCommandTap else { return }
         if isVoiceCommandCapturing {
             isSharingVoiceCommandTap = true
             audioEngine.inputNode.removeTap(onBus: 0)
@@ -658,7 +673,7 @@ final class SessionRecorder: ObservableObject {
 
     private func scheduleMicRearm(attempt: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, self.isRecording, !self.isSharingVoiceCommandTap else { return }
+            guard let self, self.isRecordingSafe, !self.isSharingVoiceCommandTap else { return }
             if self.isVoiceCommandCapturing {
                 self.isSharingVoiceCommandTap = true
                 NSLog("[Recorder] Switched to shared VoiceCommandService tap during re-arm")
@@ -770,12 +785,14 @@ final class SessionRecorder: ObservableObject {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 NSLog("[Recorder] Photos permission denied")
+                try? FileManager.default.removeItem(at: url)
                 self.finish(url: nil)
                 return
             }
             PHPhotoLibrary.shared().performChanges({
                 PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: url)
             }) { success, error in
+                try? FileManager.default.removeItem(at: url)
                 if success {
                     NSLog("[Recorder] Saved to Photos")
                     self.finish(url: url)

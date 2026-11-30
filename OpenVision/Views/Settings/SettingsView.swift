@@ -1,20 +1,45 @@
 // OpenVision - SettingsView.swift
-// Settings: one brain (Gemini), the glasses, and the voice — nothing else.
+// Settings organized per PLAN.md §4.5 & §14.2:
+// Kính Ray-Ban Meta, Chế độ & Độ ổn định / Thông báo tiến trình, Gemini, Nghe, Đọc câu trả lời,
+// Đọc toán tiếng Việt, Trợ lý, Gỡ lỗi, Giới thiệu (correct GitHub link).
 
 import SwiftUI
 
 struct SettingsView: View {
-    // MARK: - Environment
-
     @EnvironmentObject var settingsManager: SettingsManager
     @EnvironmentObject var glassesManager: GlassesManager
-
-    // MARK: - Body
 
     var body: some View {
         NavigationStack {
             Form {
-                // AI
+                // 1. Phần cứng & Độ ổn định kết nối
+                Section {
+                    NavigationLink {
+                        GlassesSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Kính Ray-Ban Meta", systemImage: "eyeglasses")
+                            Spacer()
+                            Image(systemName: glassesManager.isRegistered ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                .foregroundColor(glassesManager.isRegistered ? Theme.success : Theme.warning)
+                        }
+                    }
+
+                    NavigationLink {
+                        WorkflowModeSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Ổn định kết nối & Thông báo", systemImage: "bolt.shield.fill")
+                            Spacer()
+                            Text(settingsManager.settings.usageMode.shortLabel)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Kính & Độ ổn định")
+                }
+
+                // 2. Gemini
                 Section {
                     NavigationLink {
                         GeminiSettingsView()
@@ -33,7 +58,47 @@ struct SettingsView: View {
                             }
                         }
                     }
+                } header: {
+                    Text("AI")
+                }
 
+                // 3. Nghe & Đọc
+                Section {
+                    NavigationLink {
+                        VoiceSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Nghe giọng nói", systemImage: "mic.fill")
+                            Spacer()
+                            Text(settingsManager.settings.buttonFirstA2DPMode && settingsManager.settings.usageMode == .study
+                                 ? "Nút kính (A2DP)"
+                                 : (settingsManager.settings.wakeWordEnabled ? settingsManager.settings.wakeWord : "Tắt"))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        ReadingSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Đọc câu trả lời", systemImage: "speaker.wave.3.fill")
+                            Spacer()
+                            Text(settingsManager.settings.dictationMode ? "Đọc chép" : "Liên tục")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        MathSpeechSettingsView()
+                    } label: {
+                        Label("Đọc toán tiếng Việt", systemImage: "function")
+                    }
+                } header: {
+                    Text("Âm thanh & Giọng đọc")
+                }
+
+                // 4. Trợ lý
+                Section {
                     NavigationLink {
                         AdditionalInstructionsView()
                     } label: {
@@ -51,51 +116,21 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("AI")
+                    Text("Trợ lý")
                 }
 
-                // Glasses
+                // 5. Gỡ lỗi
                 Section {
                     NavigationLink {
-                        GlassesSettingsView()
+                        DebugSettingsView()
                     } label: {
-                        HStack {
-                            Label("Kính Ray-Ban Meta", systemImage: "eyeglasses")
-                            Spacer()
-                            Image(systemName: glassesManager.isRegistered ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                                .foregroundColor(glassesManager.isRegistered ? Theme.success : Theme.warning)
-                        }
+                        Label("Gỡ lỗi & Nhật ký", systemImage: "ladybug.fill")
                     }
                 } header: {
-                    Text("Phần cứng")
+                    Text("Chẩn đoán")
                 }
 
-                // Voice
-                Section {
-                    NavigationLink {
-                        VoiceSettingsView()
-                    } label: {
-                        HStack {
-                            Label("Giọng nói", systemImage: "mic.fill")
-                            Spacer()
-                            Text(settingsManager.settings.wakeWordEnabled ? settingsManager.settings.wakeWord : "Tắt")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("Giọng nói")
-                }
-
-                // Display
-                Section {
-                    Toggle(isOn: $settingsManager.settings.showTranscripts) {
-                        Label("Hiện hội thoại trên màn hình", systemImage: "text.bubble")
-                    }
-                } header: {
-                    Text("Hiển thị")
-                }
-
-                // About
+                // 6. Giới thiệu
                 Section {
                     HStack {
                         Label("Phiên bản", systemImage: "info.circle")
@@ -103,14 +138,26 @@ struct SettingsView: View {
                         Text("\(Config.appVersion) (\(Config.buildNumber))")
                             .foregroundColor(.secondary)
                     }
-
-                    Link(destination: URL(string: "https://github.com/darwnlinz1/OpenVision")!) {
+                    HStack {
+                        Label("Meta DAT SDK", systemImage: "cpu")
+                        Spacer()
+                        Text("1.1.0")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Label("Model", systemImage: "sparkles")
+                        Spacer()
+                        Text(GeminiLiveService.modelChain.joined(separator: " → "))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Link(destination: URL(string: "https://github.com/darwnlinz1/Visor-iOS-Solver")!) {
                         Label("Mã nguồn trên GitHub", systemImage: "link")
                     }
                 } header: {
                     Text("Giới thiệu")
                 } footer: {
-                    Text("OpenVision là phần mềm mã nguồn mở (MIT).")
+                    Text("OpenVision — Mã nguồn mở (MIT).")
                 }
             }
             .navigationTitle("Cài đặt")

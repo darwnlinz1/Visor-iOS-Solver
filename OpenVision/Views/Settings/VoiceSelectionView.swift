@@ -3,6 +3,7 @@
 
 import SwiftUI
 import AVFoundation
+import UIKit
 
 struct VoiceSelectionView: View {
     /// "vi" or "en".
@@ -43,9 +44,13 @@ struct VoiceSelectionView: View {
             }
 
             Section {
-                Link(destination: URL(string: "App-prefs:ACCESSIBILITY&path=SPEECH")!) {
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                } label: {
                     HStack {
-                        Label("Tải thêm giọng", systemImage: "square.and.arrow.down")
+                        Label("Mở Cài đặt iOS", systemImage: "gear")
                         Spacer()
                         Image(systemName: "arrow.up.right.square")
                             .foregroundColor(.secondary)

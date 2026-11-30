@@ -57,6 +57,7 @@ struct VietnameseMathReader {
         case .setMinus: spoken = "trừ"
         case .perpendicular: spoken = "vuông góc với"
         case .parallel: spoken = "song song với"
+        case .notParallel: spoken = "không song song với"
         case .similar: spoken = "đồng dạng với"
         case .congruent: spoken = "bằng"
         case .equivalent: spoken = "đồng dư với"
@@ -243,7 +244,7 @@ struct VietnameseMathReader {
                     if case .number = previous, case .number = factor { return true }
                     return false
                 }()
-                if isCompoundGroup(factor) || isCompoundGroup(previous) || bothNumbers {
+                if factor.isGroupedBase || previous.isGroupedBase || bothNumbers {
                     out.append(w(op(.times)))
                 }
             }
@@ -309,7 +310,7 @@ struct VietnameseMathReader {
         default: exponentWords = [w("mũ")] + read(exponent)
         }
         var out: [MathReadingItem]
-        if isCompoundGroup(base) {
+        if base.isGroupedBase {
             out = read(base.unwrappingGroups) + [.punct(","), w("tất cả")] + exponentWords
         } else {
             out = read(base) + exponentWords
@@ -509,6 +510,7 @@ struct VietnameseMathReader {
     /// 0…999 999 999 in words: 21 → "hai mươi mốt", 105 → "một trăm linh năm", 15 → "mười lăm".
     /// Larger numbers stay digits.
     static func spell(_ value: Int) -> String {
+        if value == Int.min { return String(value) }
         guard value >= 0 else { return "âm " + spell(-value) }
         guard value < 1_000_000_000 else { return String(value) }
         if value == 0 { return "không" }

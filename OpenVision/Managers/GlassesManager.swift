@@ -1,28 +1,25 @@
 // OpenVision - GlassesManager.swift
-// Singleton manager for Meta Ray-Ban glasses via the Meta Wearables DAT SDK 1.0.
-//
-// Three things ride on one DeviceSession:
-//  • the capture-button link (MWDATInputs) — the glasses' own shutter reaches the app directly,
-//    so a photo goes to Gemini without waiting for the Meta AI app to import it to Camera Roll;
-//  • full-resolution stills (Camera.photo, up to the sensor's ~12 MP) — "Click & Go";
-//  • the video stream (POV recording, and the 720p fallback still via stream.capturePhoto).
-// Inputs and Camera.photo are experimental in DAT 1.0: they need the glasses in Developer Mode
-// (MetaAppID 0) or Developer Center approval. Every path here falls back to the next one.
+// Ultra-stable Meta Ray-Ban glasses manager on Meta Wearables DAT SDK 1.1.0
+// (PLAN.md T2.5, T7.1–T7.9, §14.2 Pillar 1):
+// - Fixes Zombie Camera (`camera = nil` on stop) so consecutive captures never hit an 8s timeout.
+// - Defaults to Fast Stream Still (~1.2–2.2s, cool & stable) with optional 12 MP + automatic thermal downgrade.
+// - Observes live `Device.addDeviceStateListener` (battery, thermal, hinge, don, link).
+// - Handles DAT 1.1.0 `DeviceSession.pause()/resume()`, `RegistrationError.unauthorized`,
+//   `DeviceSessionError.notRegistered`, and `StreamError.thermalHot/.batteryLow/.peakPowerLimit`.
+// - Supports background-safe reconnect whenever `SessionBackgroundKeepAlive` is active.
 
 import Foundation
 import SwiftUI
+import UIKit
 import CoreMedia
 import OSLog
 import MWDATCore
 import MWDATCamera
 import MWDATInputs
 
-/// Outcome of `Wearables.configure()` at app start (OpenVisionApp.init). The SDK traps on any
-/// `Wearables.shared` access after a failed configure, so GlassesManager reads `shared` only once
-/// this says the SDK is configured; otherwise the app runs without glasses (PLAN.md N2).
+/// Outcome of `Wearables.configure()` at app start (OpenVisionApp.init).
 @MainActor
 enum WearablesBootstrap {
-    /// Why configure() failed or did not run; nil once it succeeded.
     private(set) static var configureError: String? = "Wearables.configure() chưa chạy"
 
     static var isConfigured: Bool { configureError == nil }
@@ -35,8 +32,6 @@ enum WearablesBootstrap {
         configureError = reason
     }
 
-    /// Debug builds only: OPENVISION_SIMULATE_DAT_CONFIG_FAILURE=1 skips configure(), so CI can
-    /// launch the app the way it starts when the SDK cannot initialise.
     static var simulatesConfigureFailure: Bool {
         #if DEBUG
         return ProcessInfo.processInfo.environment["OPENVISION_SIMULATE_DAT_CONFIG_FAILURE"] == "1"
@@ -46,14 +41,6 @@ enum WearablesBootstrap {
     }
 }
 
-/// A press of the glasses' capture button.
-enum GlassesButtonPress: String {
-    case shortPress
-    case hold
-    case doublePress
-}
-
-/// Manages Meta Ray-Ban glasses registration, connection, camera and capture button.
 @MainActor
 final class GlassesManager: ObservableObject {
     // MARK: - Singleton
@@ -62,75 +49,61 @@ final class GlassesManager: ObservableObject {
 
     // MARK: - Published Properties
 
-    /// Whether the app is registered with Meta AI
     @Published var isRegistered: Bool = false
-
-    /// Currently connected device identifier
     @Published var connectedDevice: DeviceIdentifier?
-
-    /// Number of connected devices
     @Published var connectedDeviceCount: Int = 0
-
-    /// Whether camera streaming is active
     @Published var isStreaming: Bool = false
-
-    /// Last captured video frame
     @Published var lastFrame: UIImage?
-
-    /// When `lastFrame` was received.
     private(set) var lastFrameTime: Date = .distantPast
-
-    /// Last photo captured through the video stream (stream.capturePhoto)
     @Published var lastPhotoData: Data?
-
-    /// Error message for UI display
     @Published var errorMessage: String?
-
-    /// True while the capture button is routed to the app (Inputs capability active).
     @Published private(set) var isButtonLinkActive: Bool = false
-
-    /// Human-readable state of the capture-button link, for Settings.
+    @Published private(set) var connectionPhase: GlassesConnectionPhase = .disabled
     @Published private(set) var buttonLinkStatus: String = "Tắt"
-
-    /// True while a full-resolution photo is being taken / transferred from the glasses.
     @Published private(set) var isTakingPhoto: Bool = false
-
-    /// Set when the glasses SDK could not be configured at launch (Settings → Kính shows it).
-    /// Every glasses feature is off until the app is started again.
     @Published private(set) var sdkUnavailableReason: String?
+    @Published private(set) var deviceHealth: GlassesDeviceHealth = GlassesDeviceHealth()
+    @Published private(set) var configurationReport: MWDATConfigurationReport =
+        MWDATConfigurationValidator.inspect(infoDictionary: Bundle.main.infoDictionary)
 
-    /// What the wearer sees when a glasses feature is used without a configured SDK.
+    /// Source of the last photo delivered by the glasses (T7.3 / T7.4).
+    @Published private(set) var lastPhotoSource: String?
+    /// Camera-on-demand telemetry (T7.9).
+    @Published private(set) var cameraActivationCount: Int = 0
+    @Published private(set) var totalCameraActiveSeconds: TimeInterval = 0
+
     static var sdkUnavailableMessage: String {
         "SDK kính chưa khởi tạo được: \(WearablesBootstrap.configureError ?? "không rõ lỗi")"
     }
 
     // MARK: - Private Properties
 
-    /// `Wearables.shared`, or nil after a failed configure(). Read lazily, never before
-    /// WearablesBootstrap says the SDK is configured: `shared` traps otherwise.
     private var wearables: (any WearablesInterface)? {
         WearablesBootstrap.isConfigured ? Wearables.shared : nil
     }
 
-    // Session: one per link to the glasses. Camera and Inputs are its children.
+    // Session
     private var deviceSession: DeviceSession?
     private var sessionStarted = false
+    private var sessionPaused = false
     private var sessionGeneration = 0
     private var sessionStartTask: Task<DeviceSession?, Never>?
     private var sessionMonitorTask: Task<Void, Never>?
     private var sessionErrorTask: Task<Void, Never>?
 
-    // Camera: attached once per session; the stream and the still shutter compete for it.
+    // Camera & shared capture task (T7.2)
     private var camera: Camera?
+    private var cameraActiveSince: Date?
+    private var captureTask: Task<Data?, Never>?
     private var photoTokens: [any AnyListenerToken] = []
     private var photoStarted = false
     private var pendingPhoto: CheckedContinuation<Data?, Never>?
     private var pendingPhotoID = UUID()
-    /// Consecutive full-resolution failures; after two the app stops trying for this session
-    /// (Camera.photo not approved / not supported) and goes straight to the stream still.
+    private var lastTransferProgressAt: Date = .distantPast
+    /// Consecutive full-resolution failures; never reset per call (fixes B8 / T7.3).
     private var fullPhotoFailures = 0
 
-    // Capture-button link (MWDATInputs)
+    // Capture / Action button link (MWDATInputs)
     private var wantsButtonLink = false
     private var linkIncludesTouchpad = false
     private var inputs: Inputs?
@@ -141,11 +114,15 @@ final class GlassesManager: ObservableObject {
     private var inputsPermissionDenied = false
     private var inputsRevivalTask: Task<Void, Never>?
     private var linkRetryTask: Task<Void, Never>?
-    private var linkRetryDelay: UInt64 = 5
+    private var reconnectPolicy = GlassesReconnectPolicy()
+    private var inputDeduplicator = GlassesInputDeduplicator()
+    private let actionButtonDetector = ActionButtonPressDetector()
+    private var foregroundObserver: NSObjectProtocol?
 
-    // Listener tokens (retained to keep subscriptions active)
+    // Listener tokens
     private var registrationTask: Task<Void, Never>?
     private var devicesTask: Task<Void, Never>?
+    private var deviceStateToken: (any AnyListenerToken)?
     private var stateListenerToken: (any AnyListenerToken)?
     private var videoFrameListenerToken: (any AnyListenerToken)?
     private var photoDataListenerToken: (any AnyListenerToken)?
@@ -153,67 +130,118 @@ final class GlassesManager: ObservableObject {
 
     // MARK: - Callbacks
 
-    /// Called when a video frame is received
     var onVideoFrame: ((UIImage) -> Void)?
-
-    /// Raw sample buffer for every video frame — SessionRecorder muxes the POV video from it.
     var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
-
-    /// Called when a photo arrives through the video stream (stream.capturePhoto)
     var onPhotoCaptured: ((Data) -> Void)?
-
-    /// Called when the wearer presses the glasses' capture button (button link active).
+    var onPhotoProgress: ((_ bytesReceived: Int, _ totalBytes: Int) -> Void)?
     var onCaptureButton: ((GlassesButtonPress) -> Void)?
+    var onReconnecting: ((_ attempt: Int) -> Void)?
+    var onHealthWarning: ((_ message: String) -> Void)?
 
     // MARK: - Initialization
 
     private init() {
-        print("[GlassesManager] Initializing")
+        AppLog.info(.glasses, "Initializing GlassesManager (DAT 1.1.0)")
+        actionButtonDetector.onPressClassified = { [weak self] press in
+            AppLog.info(.glasses, "Action button classified: \(press.rawValue)")
+            self?.onCaptureButton?(press)
+        }
         guard let wearables else {
-            // NSLog, not print: it reaches the console at once (CI's launch check reads it).
             sdkUnavailableReason = Self.sdkUnavailableMessage
-            NSLog("[GlassesManager] %@ (glasses features off until the app restarts)", Self.sdkUnavailableMessage)
+            setConnectionPhase(.sdkUnavailable(Self.sdkUnavailableMessage))
+            AppLog.warning(.glasses, "\(Self.sdkUnavailableMessage) (glasses features off until the app restarts)")
             return
         }
         setupRegistrationListener(wearables)
         setupDevicesListener(wearables)
+        setupForegroundObserver()
     }
 
-    /// The SDK, or nil when configure() failed at launch; then `errorMessage` says so (unless
-    /// `reportError` is false, for background work the wearer did not ask for).
+    private func setConnectionPhase(_ phase: GlassesConnectionPhase) {
+        connectionPhase = phase
+        buttonLinkStatus = phase.displayText
+        isButtonLinkActive = phase.isReady
+    }
+
+    private func setupForegroundObserver() {
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.configurationReport = MWDATConfigurationValidator.inspect(infoDictionary: Bundle.main.infoDictionary)
+                guard self.wantsButtonLink, !self.isButtonLinkActive, !self.inputsPermissionDenied else { return }
+                guard self.isRegistered, self.connectedDevice != nil, !self.isTakingPhoto else { return }
+                AppLog.info(.glasses, "App active — verifying glasses button link")
+                self.reconnectPolicy.reset()
+                Task { await self.startButtonLink() }
+            }
+        }
+    }
+
     private func requireSDK(reportError: Bool = true) -> (any WearablesInterface)? {
         if let wearables { return wearables }
-        print("[GlassesManager] \(Self.sdkUnavailableMessage)")
+        AppLog.warning(.glasses, Self.sdkUnavailableMessage)
         if reportError { errorMessage = Self.sdkUnavailableMessage }
         return nil
     }
 
     // MARK: - Registration
 
-    /// Register app with Meta AI
     func register() async throws {
-        print("[GlassesManager] Starting registration")
+        AppLog.info(.glasses, "Starting registration")
         guard let wearables = requireSDK() else { return }
 
         for await state in wearables.registrationStateStream() {
             if case .registered = state {
-                print("[GlassesManager] Already registered")
+                AppLog.info(.glasses, "Already registered")
                 isRegistered = true
                 return
             }
             break
         }
 
-        try await wearables.startRegistration()
-        print("[GlassesManager] Registration initiated, waiting for Meta AI callback")
+        do {
+            try await wearables.startRegistration()
+            AppLog.info(.glasses, "Registration initiated, waiting for Meta AI callback")
+        } catch let regError as RegistrationError {
+            let message = Self.userMessage(for: regError)
+            errorMessage = message
+            AppLog.error(.glasses, "Registration failed (\(regError)): \(message)")
+            throw regError
+        }
     }
 
-    /// Unregister app from Meta AI
+    private static func userMessage(for error: RegistrationError) -> String {
+        switch error {
+        case .unauthorized:
+            return "Meta chưa cho phép app này đăng ký. Kiểm tra App ID, Bundle ID và Team ID trong Wearables Developer Center (hoặc bật Developer Mode trong Meta AI)."
+        case .metaAINotInstalled:
+            return "Chưa cài ứng dụng Meta AI trên iPhone."
+        case .configurationInvalid:
+            return "Cấu hình MWDAT trong Info.plist chưa hợp lệ."
+        case .networkUnavailable:
+            return "Không có kết nối mạng để đăng ký với Meta AI."
+        case .alreadyRegistered:
+            return "App đã được đăng ký với Meta AI."
+        case .unknown:
+            return "Đăng ký với Meta AI thất bại (không rõ lỗi)."
+        @unknown default:
+            return error.description
+        }
+    }
+
     func unregister() async {
-        print("[GlassesManager] Starting unregistration")
+        AppLog.info(.glasses, "Starting unregistration")
         guard let wearables = requireSDK() else { return }
         wantsButtonLink = false
         linkRetryTask?.cancel()
+        linkRetryTask = nil
+        inputsRevivalTask?.cancel()
+        inputsRevivalTask = nil
+        reconnectPolicy.reset()
         endSession()
 
         do {
@@ -221,32 +249,45 @@ final class GlassesManager: ObservableObject {
             isRegistered = false
             connectedDevice = nil
             connectedDeviceCount = 0
+            deviceHealth = GlassesDeviceHealth()
+            deviceStateToken = nil
             errorMessage = nil
-            print("[GlassesManager] Unregistration successful")
+            setConnectionPhase(.unregistered)
+            AppLog.info(.glasses, "Unregistration successful")
         } catch {
             errorMessage = "Huỷ đăng ký thất bại: \(error.localizedDescription)"
-            print("[GlassesManager] Unregistration error: \(error)")
+            AppLog.error(.glasses, "Unregistration error: \(error.localizedDescription)")
         }
     }
 
-    /// Stage/update the on-glasses developer component through Meta AI (Settings → Kính).
     func openDATGlassesAppUpdate() async {
         guard let wearables = requireSDK() else { return }
         do {
             try await wearables.openDATGlassesAppUpdate()
         } catch {
             errorMessage = "Không mở được cập nhật: \(error.localizedDescription)"
+            AppLog.error(.glasses, "openDATGlassesAppUpdate error: \(error.localizedDescription)")
         }
     }
 
-    // MARK: - Session
+    // MARK: - Session (DAT 1.1.0 pause/resume + warm reuse)
 
-    /// The started session for the connected glasses — reused when one is up, otherwise created
-    /// and started (≤ 15 s). Concurrent callers share one start attempt.
-    /// `reportErrors: false` for background work (the button link's retries): failures go to the
-    /// log and the link status, not to an alert the wearer didn't ask for.
     private func ensureSession(reportErrors: Bool = true) async -> DeviceSession? {
-        if let session = deviceSession, sessionStarted { return session }
+        if let session = deviceSession {
+            if sessionStarted && session.state == .started {
+                return session
+            }
+            if sessionPaused || session.state == .paused {
+                AppLog.info(.glasses, "Resuming paused DAT 1.1.0 DeviceSession")
+                session.resume()
+                if await waitUntil(seconds: 6.0, { session.state == .started }) {
+                    sessionStarted = true
+                    sessionPaused = false
+                    return session
+                }
+                AppLog.warning(.glasses, "Paused session did not resume in time — rebuilding")
+            }
+        }
         if let task = sessionStartTask { return await task.value }
         let task = Task { @MainActor [weak self] () -> DeviceSession? in
             guard let self else { return nil }
@@ -260,7 +301,7 @@ final class GlassesManager: ObservableObject {
 
     private func startSession(reportErrors: Bool) async -> DeviceSession? {
         func report(_ message: String) {
-            print("[GlassesManager] \(message)")
+            AppLog.warning(.glasses, message)
             if reportErrors { errorMessage = message }
         }
         guard let wearables = requireSDK(reportError: reportErrors) else { return nil }
@@ -273,10 +314,8 @@ final class GlassesManager: ObservableObject {
             return nil
         }
 
-        // The SDK's own verdict on whether it can drive this hardware — surfaces firmware/SDK
-        // mismatches that otherwise fail as an opaque "Device unavailable" at session start.
         if let device = wearables.deviceForIdentifier(deviceId) {
-            print("[GlassesManager] Device \(device.nameOrId()): type=\(device.deviceType()) link=\(device.linkState) compatibility=\(device.compatibility())")
+            AppLog.info(.glasses, "Device \(device.nameOrId()): type=\(device.deviceType()) link=\(device.linkState) compatibility=\(device.compatibility()) battery=\(device.batteryLevel.map(String.init) ?? "?") thermal=\(device.thermalLevel)")
             if device.compatibility() == .deviceUpdateRequired {
                 report("Kính cần cập nhật firmware — cập nhật trong app Meta AI")
             } else if device.compatibility() == .sdkUpdateRequired {
@@ -284,47 +323,75 @@ final class GlassesManager: ObservableObject {
             }
         }
 
-        // Tear down whatever is left of an old session first.
         endSession()
 
         do {
-            // SpecificDeviceSelector stays the more reliable choice over AutoDeviceSelector
             let session = try wearables.createSession(deviceSelector: SpecificDeviceSelector(device: deviceId))
             sessionGeneration += 1
             let generation = sessionGeneration
             deviceSession = session
             sessionStarted = false
+            sessionPaused = false
 
-            // Subscribe before start() so the .started transition can't be missed.
             let stateStream = session.stateStream()
             sessionMonitorTask = Task { @MainActor [weak self] in
                 for await state in stateStream {
-                    print("[GlassesManager] Device session state: \(state)")
+                    AppLog.info(.glasses, "Device session state: \(state)")
                     guard let self, generation == self.sessionGeneration else { return }
-                    if state == .started {
+                    switch state {
+                    case .started:
                         self.sessionStarted = true
-                    } else if state == .stopped {
+                        self.sessionPaused = false
+                    case .paused:
+                        self.sessionStarted = false
+                        self.sessionPaused = true
+                        if self.wantsButtonLink && !self.isTakingPhoto {
+                            self.setConnectionPhase(.paused)
+                        }
+                    case .stopped:
                         self.sessionDidStop(generation: generation)
                         return
+                    default:
+                        break
                     }
                 }
             }
-            // The session can abort during startup with the reason only on its error stream.
+
             let errorStream = session.errorStream()
             sessionErrorTask = Task { @MainActor [weak self] in
                 for await error in errorStream {
-                    print("[GlassesManager] Device session error: \(error) — \(error.description)")
-                    if reportErrors, UIApplication.shared.applicationState == .active {
-                        self?.errorMessage = "Lỗi phiên kính: \(error.description)"
+                    AppLog.error(.glasses, "Device session error: \(error) — \(error.description)")
+                    guard let self else { continue }
+                    switch error {
+                    case .notRegistered:
+                        self.isRegistered = false
+                        self.setConnectionPhase(.unregistered)
+                        if reportErrors { self.errorMessage = "App chưa được đăng ký với Meta AI. Hãy đăng ký lại trong Cài đặt → Kính." }
+                    case .thermalCritical, .thermalEmergency:
+                        self.onHealthWarning?("Kính đang quá nhiệt. Đã tạm hạ chế độ chụp để giữ kết nối.")
+                    case .batteryCritical, .peakPowerShutdown:
+                        self.onHealthWarning?("Pin kính đang yếu. Hãy sạc kính sớm để tránh ngắt kết nối.")
+                    default:
+                        if reportErrors, UIApplication.shared.applicationState == .active {
+                            self.errorMessage = "Lỗi phiên kính: \(error.description)"
+                        }
                     }
                 }
             }
 
-            print("[GlassesManager] Starting device session...")
+            AppLog.info(.glasses, "Starting DAT 1.1.0 device session...")
             try session.start()
+            if session.state == .started {
+                sessionStarted = true
+            }
 
             let deadline = Date().addingTimeInterval(15)
             while !sessionStarted, Date() < deadline, deviceSession != nil, generation == sessionGeneration {
+                if session.state == .started {
+                    sessionStarted = true
+                    break
+                }
+                if session.state == .stopped { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard sessionStarted, generation == sessionGeneration else {
@@ -333,8 +400,18 @@ final class GlassesManager: ObservableObject {
                 if generation == sessionGeneration { endSession() }
                 return nil
             }
-            print("[GlassesManager] Device session started")
+            AppLog.info(.glasses, "Device session started")
             return session
+        } catch let sessionErr as DeviceSessionError {
+            if case .notRegistered = sessionErr {
+                isRegistered = false
+                setConnectionPhase(.unregistered)
+                report("Chưa đăng ký với Meta AI. Vào Cài đặt → Kính → Đăng ký app.")
+            } else {
+                report("Không mở được phiên kết nối kính: \(sessionErr.description)")
+            }
+            endSession()
+            return nil
         } catch {
             report("Không mở được phiên kết nối kính: \(error.localizedDescription)")
             endSession()
@@ -342,19 +419,20 @@ final class GlassesManager: ObservableObject {
         }
     }
 
-    /// The glasses ended the session (folded, out of range, another app took them…).
     private func sessionDidStop(generation: Int) {
         guard generation == sessionGeneration else { return }
-        print("[GlassesManager] Device session stopped by the device")
+        AppLog.warning(.glasses, "Device session stopped by the device")
         endSession()
         scheduleLinkRetry()
     }
 
-    /// Stop the session and forget every child (camera, photo, inputs, stream listeners).
     private func endSession() {
+        recordCameraStopped(reason: "endSession")
         sessionGeneration += 1
         resolvePendingPhoto(nil)
         teardownInputs(removeFromSession: false)
+        actionButtonDetector.reset()
+        inputDeduplicator.reset()
         camera?.stop()
         deviceSession?.stop()
         sessionMonitorTask?.cancel()
@@ -367,6 +445,7 @@ final class GlassesManager: ObservableObject {
         camera = nil
         deviceSession = nil
         sessionStarted = false
+        sessionPaused = false
         isStreaming = false
         lastFrame = nil
         lastFrameTime = .distantPast
@@ -377,7 +456,7 @@ final class GlassesManager: ObservableObject {
         do {
             var status = try await wearables.checkPermissionStatus(.camera)
             if status != .granted {
-                print("[GlassesManager] Requesting camera permission...")
+                AppLog.info(.glasses, "Requesting camera permission...")
                 status = try await wearables.requestPermission(.camera)
             }
             guard status == .granted else {
@@ -387,21 +466,18 @@ final class GlassesManager: ObservableObject {
             return true
         } catch {
             errorMessage = "Lỗi quyền camera kính: \(error.localizedDescription)"
-            print("[GlassesManager] Permission error: \(error)")
+            AppLog.error(.glasses, "Permission error: \(error.localizedDescription)")
             return false
         }
     }
 
-    /// The session's camera, attached once per session (the stream configuration is fixed at
-    /// attach time: 720p raw, which the POV recording and the fallback still both use).
     private func cameraForSession(_ session: DeviceSession) -> Camera? {
         if let camera { return camera }
         do {
-            let config = StreamConfiguration(videoCodec: .raw, resolution: .high, frameRate: 30)
-            // Order matters: the session must be STARTED before addCamera, else nil.
+            let config = StreamConfiguration(videoCodec: .raw, resolution: .high, frameRate: 24)
             guard let cam = try session.addCamera(config: config) else {
                 errorMessage = "Không gắn được camera vào phiên kính"
-                print("[GlassesManager] addCamera returned nil")
+                AppLog.error(.glasses, "addCamera returned nil")
                 return nil
             }
             camera = cam
@@ -409,22 +485,34 @@ final class GlassesManager: ObservableObject {
             return cam
         } catch {
             errorMessage = "Không gắn được camera: \(error.localizedDescription)"
-            print("[GlassesManager] addCamera error: \(error)")
+            AppLog.error(.glasses, "addCamera error: \(error.localizedDescription)")
             return nil
         }
     }
 
+    // MARK: - Camera Telemetry (T7.9)
+
+    private func recordCameraStarted(reason: String) {
+        guard cameraActiveSince == nil else { return }
+        cameraActiveSince = Date()
+        cameraActivationCount += 1
+        AppLog.info(.glasses, "Camera start (reason: \(reason), count: \(cameraActivationCount))")
+    }
+
+    private func recordCameraStopped(reason: String) {
+        guard let started = cameraActiveSince else { return }
+        let elapsed = Date().timeIntervalSince(started)
+        totalCameraActiveSeconds += elapsed
+        cameraActiveSince = nil
+        AppLog.info(.glasses, "Camera stop (reason: \(reason), active: \(String(format: "%.1f", elapsed))s)")
+    }
+
     // MARK: - Streaming
 
-    /// Start camera streaming from glasses
-    func startStreaming() async {
-        guard !isStreaming else {
-            print("[GlassesManager] Already streaming")
-            return
-        }
-        // A still is crossing: starting the stream now would take the sensor from it.
+    func startStreaming(reason: String = "pov_recording") async {
+        guard !isStreaming else { return }
         guard !isTakingPhoto else {
-            print("[GlassesManager] Not starting the stream — a photo is being taken")
+            AppLog.info(.glasses, "Not starting stream — a photo capture is in progress")
             return
         }
         guard requireSDK() != nil else { return }
@@ -433,99 +521,160 @@ final class GlassesManager: ObservableObject {
             return
         }
         guard await ensureCameraPermission() else { return }
-        print("[GlassesManager] Starting camera stream")
-        isStreaming = await wakeCamera() != nil
+        AppLog.info(.glasses, "Starting camera stream (reason: \(reason))")
+        isStreaming = await wakeCamera(reason: reason) != nil
         reviveInputsIfNeeded()
     }
 
-    /// Start the camera's video stream and wait until frames flow. A camera switched off after
-    /// an earlier capture is started again through its stream; if it will not come back, the
-    /// session is rebuilt once with a fresh camera.
-    private func wakeCamera() async -> Camera? {
+    private func acquireCamera(reason: String) async -> Camera? {
         for attempt in 1...2 {
-            guard let session = await ensureSession(), let cam = cameraForSession(session) else { return nil }
+            guard let session = await ensureSession() else { return nil }
+            if let cam = cameraForSession(session) {
+                return cam
+            }
+            AppLog.warning(.glasses, "Could not attach camera (reason: \(reason), attempt \(attempt)) — rebuilding session")
+            endSession()
+        }
+        errorMessage = "Không gắn được camera kính"
+        return nil
+    }
+
+    private func wakeCamera(reason: String) async -> Camera? {
+        for attempt in 1...2 {
+            guard let session = await ensureSession(), let cam = cameraForSession(session) else {
+                if attempt == 1 {
+                    AppLog.warning(.glasses, "Camera attach failed before stream (attempt 1) — rebuilding session")
+                    endSession()
+                    continue
+                }
+                return nil
+            }
+            if cam.stream.state == .streaming { return cam }
             setupStreamListeners(stream: cam.stream)
+            recordCameraStarted(reason: reason)
             cam.stream.start()
-            if await waitUntil(seconds: 8, { cam.stream.state == .streaming }) { return cam }
-            print("[GlassesManager] Camera stream did not start (attempt \(attempt)) — rebuilding the session")
+            if await waitUntil(seconds: 5, { cam.stream.state == .streaming }) { return cam }
+            AppLog.warning(.glasses, "Camera stream did not start (attempt \(attempt)) — rebuilding session")
             endSession()
         }
         errorMessage = "Camera kính không khởi động được"
         return nil
     }
 
-    /// Stop camera streaming. The session stays up while the capture button is linked (the
-    /// button needs it); otherwise it is closed too.
     func stopStreaming() async {
         guard isStreaming || camera != nil || deviceSession != nil else { return }
-        print("[GlassesManager] Stopping camera stream")
-        guard !isTakingPhoto else { return }   // the photo path stops the camera itself
+        AppLog.info(.glasses, "Stopping camera stream")
+        guard !isTakingPhoto else { return }
 
         if wantsButtonLink, deviceSession != nil {
-            stopCameraKeepingSession()
+            releaseCameraPreservingSession(reason: "stopStreaming")
+        } else if SettingsManager.shared.settings.pauseDeviceSessionWhenIdle, let session = deviceSession, session.state == .started {
+            releaseCameraPreservingSession(reason: "stopStreaming_pause")
+            session.pause()
         } else {
             endSession()
         }
-        print("[GlassesManager] Streaming stopped")
     }
 
-    /// Camera off (LED off, battery), session and button link kept.
-    private func stopCameraKeepingSession() {
+    /// Always drops `camera = nil` after `camera?.stop()` (fixes Zombie Camera 8s timeout bug!).
+    private func releaseCameraPreservingSession(reason: String) {
+        recordCameraStopped(reason: reason)
+        resolvePendingPhoto(nil)
         if photoStarted {
             camera?.photo.stop()
-            // Cleared now, not on the async .stopped event: a capture right after must start
-            // the shutter again instead of firing on one that is going down (PhotoError.notReady).
             photoStarted = false
         }
         camera?.stream.stop()
         camera?.stop()
+        camera = nil
+        photoTokens = []
         cleanupStreamListeners()
         isStreaming = false
         lastFrame = nil
         lastFrameTime = .distantPast
     }
 
-    /// Capture a 720p still from the running video stream (fallback path).
+    func capturePhotoFromActiveStream(timeout: TimeInterval = 8.0) async -> Data? {
+        guard requireSDK() != nil, isStreaming, let stream = camera?.stream else { return nil }
+        let startedAt = Date()
+        lastPhotoData = nil
+        if stream.capturePhoto(format: .jpeg) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if let photo = lastPhotoData, !photo.isEmpty {
+                    lastPhotoData = nil
+                    recordCapturedPhoto(photo, source: "stream-still", startedAt: startedAt)
+                    return photo
+                }
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+        if let frameData = lastFrame?.jpegData(compressionQuality: 0.90) {
+            recordCapturedPhoto(frameData, source: "video-frame", startedAt: startedAt)
+            return frameData
+        }
+        return nil
+    }
+
     func capturePhoto() async {
         guard requireSDK() != nil else { return }
         guard isStreaming, let stream = camera?.stream else {
             errorMessage = "Camera kính phải đang bật để chụp"
             return
         }
-        print("[GlassesManager] Capturing photo from stream")
-        // Failures surface as StreamError.photoCaptureFailed on the error publisher.
+        AppLog.info(.glasses, "Capturing photo from stream")
         if !stream.capturePhoto(format: .jpeg) {
             errorMessage = "Không chụp được ảnh"
-            print("[GlassesManager] capturePhoto returned false")
+            AppLog.warning(.glasses, "capturePhoto returned false")
         }
     }
 
-    // MARK: - Full-resolution photo (Camera.photo, DAT 1.0, experimental)
+    // MARK: - Unified Photo Capture (T7.2 shared captureTask + T7.3 source order + Thermal Guard)
 
-    /// Take a standalone still at full sensor resolution (or 1080p) and return its JPEG bytes,
-    /// or nil so the caller can fall back to the stream still / Camera Roll.
-    ///
-    /// The SDK's camera does not power itself: the video stream is started only to wake the
-    /// sensor, the still shutter is started once frames prove it is awake, the stream is then
-    /// stopped (a running stream makes the still fail), and the capture is fired. The camera
-    /// is switched off again afterwards — "Click & Go" — and the button link, which a still
-    /// takes down (it crosses on the file-transfer channel), is attached again.
     func resetPhotoFailures() {
         fullPhotoFailures = 0
     }
 
-    func captureFullResolutionPhoto(fullResolution: Bool, timeout: TimeInterval = 25) async -> Data? {
-        guard requireSDK() != nil else { return nil }
-        guard !isTakingPhoto else { return nil }
-        guard isRegistered, connectedDevice != nil else { return nil }
-        // A recording owns the stream; the stream still is the right tool then.
-        guard !isStreaming else { return nil }
+    /// Single shared capture entrypoint (T7.2): concurrent callers join the in-flight `captureTask`.
+    /// Default (`fullResolution == false`): Fast Stream Still (~1.2–2.2s, cool & stable for 60+ turns).
+    /// Automatic thermal/battery guard downgrades 12 MP to Fast Stream Still when glasses heat up.
+    func captureFullResolutionPhoto(fullResolution: Bool, timeout: TimeInterval = 65) async -> Data? {
+        if let existing = captureTask {
+            AppLog.info(.glasses, "Joining in-flight glasses photo capture")
+            return await existing.value
+        }
+        let task = Task { @MainActor [weak self] () -> Data? in
+            guard let self else { return nil }
+            return await self.performPhotoCapture(fullResolution: fullResolution, timeout: timeout)
+        }
+        captureTask = task
+        let data = await task.value
+        captureTask = nil
+        return data
+    }
 
-        // Reset lockout on explicit capture requests
-        fullPhotoFailures = 0
+    private func performPhotoCapture(fullResolution: Bool, timeout: TimeInterval) async -> Data? {
+        guard requireSDK() != nil else { return nil }
+        guard isRegistered, connectedDevice != nil else {
+            AppLog.warning(.glasses, "Direct photo skipped: registered=\(isRegistered), connected=\(connectedDevice != nil)")
+            return nil
+        }
+        if isStreaming {
+            return await capturePhotoFromActiveStream(timeout: 8.0)
+        }
+
+        // Automatic thermal / low-battery protection: never trigger heavy 49s BT 12MP transfer on hot glasses!
+        var use12MP = fullResolution
+        if use12MP && deviceHealth.shouldPreferFastCapture {
+            use12MP = false
+            let msg = "Kính đang nóng hoặc pin yếu, đã tự chuyển sang chế độ chụp nhanh."
+            AppLog.warning(.glasses, "Thermal/battery guard downgraded 12 MP to fast stream still (thermal=\(deviceHealth.thermal), battery=\(deviceHealth.batteryPercent.map(String.init) ?? "?"))")
+            onHealthWarning?(msg)
+        }
 
         isTakingPhoto = true
         let startedAt = Date()
+        AppLog.info(.glasses, "Starting glasses photo capture (use12MP=\(use12MP), fullPhotoFailures=\(fullPhotoFailures), sessionStarted=\(sessionStarted))")
         defer {
             isTakingPhoto = false
             reviveInputsIfNeeded()
@@ -533,86 +682,143 @@ final class GlassesManager: ObservableObject {
 
         guard await ensureCameraPermission() else { return nil }
 
-        // 1. Wake the sensor with the stream (official DAT stream method).
-        guard let cam = await wakeCamera() else {
-            print("[GlassesManager] Direct photo: the camera never woke")
-            noteFullPhotoFailure()
+        // Path 1: Explicit 12 MP standalone capture (only when requested & glasses are thermally safe)
+        if use12MP && fullPhotoFailures < 2 {
+            if let cam = await acquireCamera(reason: "photo_capture_12mp") {
+                recordCameraStarted(reason: "photo_capture_12mp")
+                if let full = await captureStandalonePhoto(cam: cam, fullResolution: true, maxDuration: timeout, stallTimeout: 12.0) {
+                    stopCameraAfterPhoto()
+                    recordCapturedPhoto(full, source: "camera-photo-12mp", startedAt: startedAt)
+                    return full
+                }
+                noteFullPhotoFailure()
+                AppLog.warning(.glasses, "12 MP standalone capture failed — falling back to fast stream still")
+                releaseCameraPreservingSession(reason: "photo_capture_12mp_fallback")
+            } else {
+                AppLog.warning(.glasses, "Direct 12 MP photo: could not acquire camera")
+                stopCameraAfterPhoto()
+                return nil
+            }
+        }
+
+        // Path 2 (Default Fast-Path): Stream still (1440×1080, ~1.2–2.2s, 6s cap)
+        guard let cam = await wakeCamera(reason: use12MP ? "photo_capture_fallback" : "photo_capture_fast") else {
+            AppLog.warning(.glasses, "Direct photo: camera stream never woke")
             stopCameraAfterPhoto()
             return nil
         }
 
-        // 2. Official Stable DAT Stream Capture: trigger still without stopping the stream!
-        // Video streaming briefly pauses, delivers the full JPEG to photoDataPublisher, and resumes.
         lastPhotoData = nil
         if cam.stream.capturePhoto(format: .jpeg) {
-            let streamDeadline = Date().addingTimeInterval(min(timeout, 4.0))
+            let streamDeadline = Date().addingTimeInterval(6.0)
             while Date() < streamDeadline {
                 if let photo = lastPhotoData, !photo.isEmpty {
+                    lastPhotoData = nil
                     stopCameraAfterPhoto()
-                    let seconds = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-                    print("[GlassesManager] Direct stream still captured: \(photo.count) bytes in \(seconds) s")
+                    recordCapturedPhoto(photo, source: "stream-still", startedAt: startedAt)
                     return photo
                 }
-                try? await Task.sleep(nanoseconds: 80_000_000)
+                try? await Task.sleep(nanoseconds: 60_000_000)
             }
         }
 
-        // 3. Fallback: freshest live video frame from the active sensor
-        if let liveFrame = lastFrame?.jpegData(compressionQuality: 0.95) {
+        // Path 3: Freshest live video frame from the active sensor
+        if let liveFrame = lastFrame?.jpegData(compressionQuality: 0.90) {
             stopCameraAfterPhoto()
-            let seconds = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-            print("[GlassesManager] Live stream frame captured: \(liveFrame.count) bytes in \(seconds) s")
+            recordCapturedPhoto(liveFrame, source: "video-frame", startedAt: startedAt)
             return liveFrame
         }
 
-        // 4. Secondary fallback: Camera.photo if supported by developer firmware
-        if fullPhotoFailures < 2 {
-            if !photoStarted { cam.photo.start() }
-            if await waitUntil(seconds: 1.5, { [weak self] in self?.photoStarted == true }) {
-                cam.stream.stop()
-                _ = await waitUntil(seconds: 1.0, { cam.stream.state == .stopped })
-                let captureID = UUID()
-                pendingPhotoID = captureID
-                let data: Data? = await withCheckedContinuation { continuation in
-                    pendingPhoto = continuation
-                    cam.photo.capturePhoto(resolution: fullResolution ? .full : .large, quality: .high)
-                    Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        guard let self, self.pendingPhotoID == captureID else { return }
-                        self.resolvePendingPhoto(nil)
-                    }
-                }
-                if let data, !data.isEmpty {
-                    stopCameraAfterPhoto()
-                    return data
-                }
+        // Path 4: Secondary fallback for fast mode: Camera.photo .large (if stream still failed)
+        if !use12MP && fullPhotoFailures < 2 && !deviceHealth.shouldPreferFastCapture {
+            if let large = await captureStandalonePhoto(cam: cam, fullResolution: false, maxDuration: 25.0, stallTimeout: 12.0) {
+                stopCameraAfterPhoto()
+                recordCapturedPhoto(large, source: "camera-photo-large", startedAt: startedAt)
+                return large
             }
+            noteFullPhotoFailure()
         }
 
         stopCameraAfterPhoto()
-        noteFullPhotoFailure()
         return nil
+    }
+
+    private func captureStandalonePhoto(
+        cam: Camera,
+        fullResolution: Bool,
+        maxDuration: TimeInterval,
+        stallTimeout: TimeInterval
+    ) async -> Data? {
+        if cam.stream.state != .stopped {
+            AppLog.info(.glasses, "Stopping active stream before starting Camera.photo")
+            cam.stream.stop()
+            _ = await waitUntil(seconds: 2.0, { cam.stream.state == .stopped })
+        }
+
+        let startRequestedAt = Date()
+        if !photoStarted {
+            AppLog.info(.glasses, "Starting Camera.photo (resolution=\(fullResolution ? "full" : "large"))")
+            cam.photo.start()
+        }
+        guard await waitUntil(seconds: 5.0, { [weak self] in self?.photoStarted == true }) else {
+            AppLog.warning(.glasses, "Camera.photo did not reach .started within 5s")
+            return nil
+        }
+        let startMs = Int(Date().timeIntervalSince(startRequestedAt) * 1000)
+        AppLog.info(.glasses, "Camera.photo started in \(startMs)ms — triggering shutter")
+
+        let captureID = UUID()
+        pendingPhotoID = captureID
+        lastTransferProgressAt = Date()
+        let started = Date()
+
+        return await withCheckedContinuation { continuation in
+            pendingPhoto = continuation
+            cam.photo.capturePhoto(resolution: fullResolution ? .full : .large, quality: .high)
+            Task { @MainActor [weak self] in
+                while let self, self.pendingPhotoID == captureID {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard self.pendingPhotoID == captureID else { return }
+                    let totalElapsed = Date().timeIntervalSince(started)
+                    let stallElapsed = Date().timeIntervalSince(self.lastTransferProgressAt)
+                    if totalElapsed >= maxDuration || stallElapsed >= stallTimeout {
+                        AppLog.warning(.glasses, "Camera.photo timed out (total=\(Int(totalElapsed))s, stall=\(Int(stallElapsed))s)")
+                        self.resolvePendingPhoto(nil)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordCapturedPhoto(_ data: Data, source: String, startedAt: Date) {
+        lastPhotoSource = source
+        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+        let dims: String
+        if let info = PhotoPayload.imageInfo(data) {
+            dims = "\(info.width)x\(info.height)"
+        } else {
+            dims = "?x?"
+        }
+        AppLog.info(.photo, "Photo: \(source) \(dims) \(data.count) bytes in \(elapsed) s")
     }
 
     private func noteFullPhotoFailure() {
         fullPhotoFailures += 1
         if fullPhotoFailures >= 2 {
-            print("[GlassesManager] Full photo disabled for this session after repeated failures")
+            AppLog.warning(.glasses, "Full photo disabled for this session after repeated failures")
         }
     }
 
-    /// Shutter and camera off after a still (the session and button link stay).
     private func stopCameraAfterPhoto() {
-        if photoStarted {
-            camera?.photo.stop()
-            // Cleared now, not on the async .stopped event: a capture right after must start
-            // the shutter again instead of firing on one that is going down (PhotoError.notReady).
-            photoStarted = false
+        releaseCameraPreservingSession(reason: "stopCameraAfterPhoto")
+        if !wantsButtonLink {
+            if SettingsManager.shared.settings.pauseDeviceSessionWhenIdle, let session = deviceSession, session.state == .started {
+                session.pause()
+            } else {
+                endSession()
+            }
         }
-        camera?.stream.stop()
-        camera?.stop()
-        isStreaming = false
-        if !wantsButtonLink { endSession() }
     }
 
     private func resolvePendingPhoto(_ data: Data?) {
@@ -622,8 +828,6 @@ final class GlassesManager: ObservableObject {
         continuation.resume(returning: data)
     }
 
-    /// Subscribe to the still shutter once per camera: photoDataPublisher replays nothing, so a
-    /// listener registered per capture could miss the arrival.
     private func observePhoto(_ cam: Camera) {
         let photo = cam.photo
         photoTokens = []
@@ -632,12 +836,12 @@ final class GlassesManager: ObservableObject {
         photoTokens.append(photo.statePublisher.listen { [weak self] state in
             Task { @MainActor in
                 guard let self else { return }
-                print("[GlassesManager] Photo state: \(state)")
+                AppLog.info(.glasses, "Photo state: \(state)")
                 if case .started = state {
                     self.photoStarted = true
                 } else if case .stopped = state {
                     self.photoStarted = false
-                    self.resolvePendingPhoto(nil)   // a still cannot outlive its shutter
+                    self.resolvePendingPhoto(nil)
                 }
             }
         })
@@ -650,12 +854,22 @@ final class GlassesManager: ObservableObject {
         photoTokens.append(photo.errorPublisher.listen { [weak self] error in
             let detail = String(describing: error)
             Task { @MainActor in
-                print("[GlassesManager] Photo error: \(detail)")
+                AppLog.error(.glasses, "Photo error: \(detail)")
+                if case .deviceHealthCritical = error {
+                    self?.onHealthWarning?("Kính đang nóng hoặc pin yếu, chuyển sang chụp nhanh.")
+                }
                 self?.resolvePendingPhoto(nil)
             }
         })
-        photoTokens.append(photo.transferProgressPublisher.listen { progress in
-            print("[GlassesManager] Photo transfer: \(progress.bytesReceived)/\(progress.totalBytes) bytes")
+        photoTokens.append(photo.transferProgressPublisher.listen { [weak self] progress in
+            let received = Int(clamping: progress.bytesReceived)
+            let total = Int(clamping: progress.totalBytes)
+            Task { @MainActor in
+                guard let self else { return }
+                self.lastTransferProgressAt = Date()
+                self.onPhotoProgress?(received, total)
+            }
+            AppLog.debug(.glasses, "Photo transfer: \(received)/\(total) bytes")
         })
     }
 
@@ -668,103 +882,136 @@ final class GlassesManager: ObservableObject {
         return condition()
     }
 
-    // MARK: - Capture-button link (MWDATInputs, experimental)
+    // MARK: - Capture & Action button link (MWDATInputs)
 
-    /// Apply the capture-button settings (Settings screen and app start share this).
     func applySettings(_ settings: AppSettings) async {
         await configureButtonLink(enabled: settings.captureButtonEnabled,
                                   includeTouchpad: settings.captureButtonIncludeTouchpad)
     }
 
-    /// Route the glasses' capture button to the app (or give it back to the glasses).
-    /// `includeTouchpad` widens the request to the temple touchpad — only for glasses whose
-    /// button presses never arrive otherwise; the touchpad then stops controlling media.
+    func reconnectButtonLink() async {
+        guard wantsButtonLink else { return }
+        AppLog.info(.glasses, "Manual reconnect of glasses button link requested")
+        linkRetryTask?.cancel()
+        linkRetryTask = nil
+        inputsRevivalTask?.cancel()
+        inputsRevivalTask = nil
+        inputsPermissionDenied = false
+        reconnectPolicy.reset()
+        resetPhotoFailures()
+        if !isStreaming && !isTakingPhoto {
+            endSession()
+        } else {
+            teardownInputs(removeFromSession: true)
+        }
+        await startButtonLink()
+    }
+
     func configureButtonLink(enabled: Bool, includeTouchpad: Bool) async {
         let changed = includeTouchpad != linkIncludesTouchpad
         wantsButtonLink = enabled
         linkIncludesTouchpad = includeTouchpad
         linkRetryTask?.cancel()
-        linkRetryDelay = 5
+        linkRetryTask = nil
+        inputsRevivalTask?.cancel()
+        inputsRevivalTask = nil
+        reconnectPolicy.reset()
 
         guard enabled else {
             teardownInputs(removeFromSession: true)
-            buttonLinkStatus = "Tắt"
+            setConnectionPhase(.disabled)
             if !isStreaming && !isTakingPhoto { endSession() }
             return
         }
+        inputsPermissionDenied = false
         if changed { teardownInputs(removeFromSession: true) }
         await startButtonLink()
     }
 
+    private var canReconnectInCurrentAppState: Bool {
+        UIApplication.shared.applicationState != .background || SessionBackgroundKeepAlive.shared.isRunning
+    }
+
     private func startButtonLink() async {
         guard wantsButtonLink, inputs == nil, !inputsPermissionDenied else { return }
-        guard requireSDK(reportError: false) != nil else { buttonLinkStatus = Self.sdkUnavailableMessage; return }
-        guard isRegistered else { buttonLinkStatus = "Chưa đăng ký kính"; return }
-        guard connectedDevice != nil else { buttonLinkStatus = "Chờ kính kết nối…"; return }
+        guard requireSDK(reportError: false) != nil else {
+            setConnectionPhase(.sdkUnavailable(Self.sdkUnavailableMessage))
+            return
+        }
+        guard isRegistered else {
+            setConnectionPhase(.unregistered)
+            return
+        }
+        guard connectedDevice != nil else {
+            setConnectionPhase(.waitingForGlasses)
+            return
+        }
+        guard canReconnectInCurrentAppState else {
+            AppLog.info(.glasses, "App idle in background without active session — deferring button link until foreground")
+            setConnectionPhase(.waitingForGlasses)
+            return
+        }
 
-        buttonLinkStatus = "Đang kết nối…"
+        setConnectionPhase(.connectingSession)
         guard let session = await ensureSession(reportErrors: false) else {
-            buttonLinkStatus = "Không mở được phiên kính"
             scheduleLinkRetry()
             return
         }
-        // Attached straight after .started, Inputs can fail once with deviceDisconnected:
-        // give the link a beat to settle (Meta's BirdSpotter sample hit this on hardware).
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
-        guard wantsButtonLink, inputs == nil, deviceSession != nil else { return }
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        guard wantsButtonLink, inputs == nil, deviceSession != nil, sessionStarted else { return }
         attachInputs(to: session)
     }
 
     private func attachInputs(to session: DeviceSession) {
-        // `sources` is a request to the glasses (they route those surfaces to the app instead
-        // of their own handler), not a filter. Without the touchpad, back keeps its system role.
+        if inputs != nil { teardownInputs(removeFromSession: true) }
+
         let configuration = linkIncludesTouchpad
-            ? InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
-            : InputsConfiguration(sources: [.captureButton], consumeBack: false)
+            ? InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: false)
+            : InputsConfiguration(sources: [.captureButton, .actionButton], consumeBack: false)
 
         let attached: Inputs?
         do {
             attached = try session.addInputs(configuration: configuration)
         } catch {
-            print("[GlassesManager] addInputs failed: \(error)")
-            buttonLinkStatus = "Không gắn được nút chụp — thử lại…"
+            AppLog.warning(.glasses, "addInputs failed: \(error.localizedDescription)")
+            try? session.removeInputs()
             scheduleLinkRetry()
             return
         }
         guard let attached else {
-            print("[GlassesManager] addInputs returned nil")
-            buttonLinkStatus = "Kính này không gửi nút chụp cho app"
+            AppLog.warning(.glasses, "addInputs returned nil")
+            setConnectionPhase(.sdkUnavailable("Kính này không gửi nút bấm cho app"))
             return
         }
 
         inputs = attached
         inputsHasActivated = false
-        buttonLinkStatus = "Đang kích hoạt…"
+        setConnectionPhase(.attachingInputs)
 
-        // The event stream has room for exactly one reader.
         let events = attached.events
         inputsDrainTask = Task { @MainActor [weak self] in
             for await event in events {
                 self?.receive(event)
             }
-            print("[GlassesManager] Inputs event stream ended")
+            AppLog.info(.glasses, "Inputs event stream ended")
+            guard let self, !Task.isCancelled else { return }
+            if self.wantsButtonLink && !self.inputsPermissionDenied && self.inputs != nil {
+                self.isButtonLinkActive = false
+                self.reviveInputsIfNeeded()
+            }
         }
 
         inputsStateToken = attached.statePublisher.listen { [weak self] state in
             Task { @MainActor in
                 guard let self else { return }
-                print("[GlassesManager] Inputs state: \(state)")
+                AppLog.info(.glasses, "Inputs state: \(state)")
                 if case .active = state {
                     self.inputsHasActivated = true
-                    self.isButtonLinkActive = true
-                    self.buttonLinkStatus = "Đang hoạt động"
-                    self.linkRetryDelay = 5
+                    self.reconnectPolicy.reset()
+                    self.setConnectionPhase(.ready)
                 } else if case .inactive = state {
-                    // `inactive` is also the state Inputs is born in: only a link that was
-                    // active and went quiet (a still crossed, the link blinked) is revived.
                     guard self.inputsHasActivated else { return }
-                    self.isButtonLinkActive = false
-                    self.buttonLinkStatus = "Đang kết nối lại…"
+                    self.setConnectionPhase(.attachingInputs)
                     self.reviveInputsIfNeeded()
                 }
             }
@@ -773,12 +1020,14 @@ final class GlassesManager: ObservableObject {
             let detail = String(describing: error)
             Task { @MainActor in
                 guard let self else { return }
-                print("[GlassesManager] Inputs error: \(detail)")
+                AppLog.error(.glasses, "Inputs error: \(detail)")
                 if detail.localizedCaseInsensitiveContains("permissionDenied") {
-                    // Not fixable with requestPermission: the capability isn't enabled for the app.
                     self.inputsPermissionDenied = true
-                    self.isButtonLinkActive = false
-                    self.buttonLinkStatus = "Meta chưa cho phép app nhận nút chụp — bật Developer Mode trong Meta AI"
+                    self.teardownInputs(removeFromSession: true)
+                    self.setConnectionPhase(.permissionDenied)
+                } else {
+                    self.teardownInputs(removeFromSession: true)
+                    self.reviveInputsIfNeeded()
                 }
             }
         }
@@ -786,28 +1035,47 @@ final class GlassesManager: ObservableObject {
 
     private func receive(_ event: InputEvent) {
         switch event {
-        case let .capture(pressType, source, _):
+        case let .capture(pressType, source, timestampMs):
+            guard inputDeduplicator.shouldAccept(channel: "capture-\(source)", timestampMs: timestampMs) else {
+                AppLog.debug(.glasses, "Deduplicated capture event at \(timestampMs)ms")
+                return
+            }
             let press: GlassesButtonPress
             switch pressType {
             case .shortPress: press = .shortPress
             case .hold: press = .hold
             case .doublePress: press = .doublePress
-            @unknown default:
-                print("[GlassesManager] Ignored capture press \(pressType)")
+            @unknown default: return
+            }
+            AppLog.info(.glasses, "Capture button: \(press.rawValue) from \(source)")
+            onCaptureButton?(press)
+
+        case let .button(buttonType, source, timestampMs):
+            guard inputDeduplicator.shouldAccept(channel: "button-\(source)", timestampMs: timestampMs) else {
                 return
             }
-            print("[GlassesManager] Capture button: \(press.rawValue) from \(source)")
-            onCaptureButton?(press)
+            AppLog.info(.glasses, "Hardware button: \(buttonType) from \(source) — classifying single/double press")
+            actionButtonDetector.registerPress()
+
         default:
-            print("[GlassesManager] Ignored input \(event)")
+            AppLog.debug(.glasses, "Ignored input \(event)")
         }
     }
 
-    /// Remove a dead Inputs and attach a fresh one (it has no start() of its own). Waits until
-    /// no still is crossing — a still is what takes the button down in the first place.
     private func reviveInputsIfNeeded() {
-        guard wantsButtonLink, !inputsPermissionDenied, inputsRevivalTask == nil else { return }
+        let isBg = UIApplication.shared.applicationState == .background
+        guard reconnectPolicy.canAttemptReconnect(
+            wantsLink: wantsButtonLink,
+            isSDKAvailable: wearables != nil,
+            isRegistered: isRegistered,
+            hasConnectedDevice: connectedDevice != nil,
+            permissionDenied: inputsPermissionDenied,
+            isAppInBackground: isBg,
+            allowBackgroundReconnect: SessionBackgroundKeepAlive.shared.isRunning
+        ) else { return }
+        guard inputsRevivalTask == nil else { return }
         guard inputs == nil || !isButtonLinkActive else { return }
+
         inputsRevivalTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.inputsRevivalTask = nil }
@@ -815,9 +1083,9 @@ final class GlassesManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
             try? await Task.sleep(nanoseconds: 800_000_000)
-            guard self.wantsButtonLink, !self.isButtonLinkActive else { return }
+            guard !Task.isCancelled, self.wantsButtonLink, !self.isButtonLinkActive, !self.inputsPermissionDenied else { return }
             self.teardownInputs(removeFromSession: true)
-            if let session = self.deviceSession, self.sessionStarted {
+            if let session = self.deviceSession, self.sessionStarted, session.state == .started {
                 self.attachInputs(to: session)
             } else {
                 await self.startButtonLink()
@@ -830,6 +1098,7 @@ final class GlassesManager: ObservableObject {
         inputsDrainTask = nil
         inputsStateToken = nil
         inputsErrorToken = nil
+        actionButtonDetector.reset()
         if removeFromSession, inputs != nil {
             try? deviceSession?.removeInputs()
         }
@@ -838,12 +1107,26 @@ final class GlassesManager: ObservableObject {
         isButtonLinkActive = false
     }
 
-    /// Try the link again later (glasses folded, out of range, session refused). Backs off to 60 s.
     private func scheduleLinkRetry() {
-        guard wantsButtonLink, !inputsPermissionDenied else { return }
+        let isBg = UIApplication.shared.applicationState == .background
+        guard reconnectPolicy.canAttemptReconnect(
+            wantsLink: wantsButtonLink,
+            isSDKAvailable: wearables != nil,
+            isRegistered: isRegistered,
+            hasConnectedDevice: connectedDevice != nil,
+            permissionDenied: inputsPermissionDenied,
+            isAppInBackground: isBg,
+            allowBackgroundReconnect: SessionBackgroundKeepAlive.shared.isRunning
+        ) else {
+            if isBg { setConnectionPhase(.waitingForGlasses) }
+            return
+        }
         linkRetryTask?.cancel()
-        let delay = linkRetryDelay
-        linkRetryDelay = min(linkRetryDelay * 2, 60)
+        let delay = reconnectPolicy.nextDelaySeconds()
+        let attempt = reconnectPolicy.attemptCount
+        setConnectionPhase(.reconnecting(attempt: attempt, delaySeconds: delay))
+        onReconnecting?(attempt)
+        AppLog.info(.glasses, "Scheduling glasses link retry #\(attempt) in \(delay)s (bg=\(isBg))")
         linkRetryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             guard let self, !Task.isCancelled, self.wantsButtonLink, self.inputs == nil else { return }
@@ -851,18 +1134,86 @@ final class GlassesManager: ObservableObject {
         }
     }
 
-    // MARK: - Private Methods
+    // MARK: - Device State & SDK Listeners
+
+    private func observeDeviceHealth(deviceId: DeviceIdentifier, wearables: any WearablesInterface) {
+        deviceStateToken = nil
+        guard let device = wearables.deviceForIdentifier(deviceId) else { return }
+        deviceStateToken = device.addDeviceStateListener { [weak self] state in
+            Task { @MainActor in
+                guard let self else { return }
+                let previous = self.deviceHealth
+                let updated = Self.mapDeviceState(state)
+                self.deviceHealth = updated
+                if updated.thermal != previous.thermal || updated.isLinkConnected != previous.isLinkConnected || updated.isHingeOpen != previous.isHingeOpen {
+                    AppLog.info(.glasses, "DeviceState: link=\(updated.isLinkConnected) battery=\(updated.batteryPercent.map(String.init) ?? "?")% thermal=\(updated.thermal.displayLabel) hingeOpen=\(updated.isHingeOpen.map(String.init) ?? "?")")
+                }
+                if updated.thermal >= .severe && previous.thermal < .severe {
+                    self.onHealthWarning?("Kính đang nóng, tự động ưu tiên chế độ chụp nhanh.")
+                }
+                // Auto-reconnect when glasses link comes back online!
+                if !previous.isLinkConnected && updated.isLinkConnected && self.wantsButtonLink && self.inputs == nil && !self.isTakingPhoto {
+                    self.reconnectPolicy.reset()
+                    Task { await self.startButtonLink() }
+                }
+            }
+        }
+    }
+
+    private static func mapDeviceState(_ state: DeviceState) -> GlassesDeviceHealth {
+        let thermal: GlassesDeviceHealth.ThermalSeverity
+        switch state.thermalLevel {
+        case .unknown: thermal = .unknown
+        case .none: thermal = .nominal
+        case .light: thermal = .light
+        case .moderate: thermal = .moderate
+        case .severe: thermal = .severe
+        case .critical, .emergency, .shutdown: thermal = .critical
+        @unknown default: thermal = .unknown
+        }
+        let isDonned: Bool?
+        switch state.donState {
+        case .donned: isDonned = true
+        case .doffed: isDonned = false
+        default: isDonned = nil
+        }
+        let isHingeOpen: Bool?
+        switch state.hingeState {
+        case .open: isHingeOpen = true
+        case .closed: isHingeOpen = false
+        default: isHingeOpen = nil
+        }
+        return GlassesDeviceHealth(
+            batteryPercent: state.batteryLevel,
+            isCharging: state.chargingState == .charging,
+            isDonned: isDonned,
+            isHingeOpen: isHingeOpen,
+            isLinkConnected: state.linkState == .connected,
+            thermal: thermal
+        )
+    }
 
     private func setupRegistrationListener(_ wearables: any WearablesInterface) {
         registrationTask = Task {
             for await state in wearables.registrationStateStream() {
                 await MainActor.run {
+                    let wasRegistered = self.isRegistered
                     if case .registered = state {
                         self.isRegistered = true
-                        print("[GlassesManager] Registration state: registered")
+                        AppLog.info(.glasses, "Registration state: registered")
+                        if !wasRegistered && self.wantsButtonLink && self.connectedDevice != nil && self.inputs == nil {
+                            self.reconnectPolicy.reset()
+                            Task { await self.startButtonLink() }
+                        }
                     } else {
                         self.isRegistered = false
-                        print("[GlassesManager] Registration state: \(state)")
+                        AppLog.info(.glasses, "Registration state: \(state)")
+                        if wasRegistered {
+                            self.linkRetryTask?.cancel()
+                            self.inputsRevivalTask?.cancel()
+                            self.endSession()
+                            self.setConnectionPhase(.unregistered)
+                        }
                     }
                 }
             }
@@ -873,14 +1224,30 @@ final class GlassesManager: ObservableObject {
         devicesTask = Task {
             for await devices in wearables.devicesStream() {
                 await MainActor.run {
-                    let hadDevice = self.connectedDevice != nil
+                    let previousDevice = self.connectedDevice
+                    let newDevice = devices.first
                     self.connectedDeviceCount = devices.count
-                    self.connectedDevice = devices.first
-                    print("[GlassesManager] Devices updated: \(devices.count) connected")
-                    // Glasses came (back) into range: bring the capture button back.
-                    if !hadDevice, self.connectedDevice != nil, self.wantsButtonLink, self.inputs == nil {
-                        self.linkRetryDelay = 5
-                        Task { await self.startButtonLink() }
+                    self.connectedDevice = newDevice
+                    AppLog.info(.glasses, "Devices updated: \(devices.count) connected")
+                    if newDevice == nil {
+                        self.deviceStateToken = nil
+                        self.deviceHealth = GlassesDeviceHealth()
+                        self.linkRetryTask?.cancel()
+                        self.linkRetryTask = nil
+                        self.inputsRevivalTask?.cancel()
+                        self.inputsRevivalTask = nil
+                        if self.deviceSession != nil { self.endSession() }
+                        self.setConnectionPhase(self.wantsButtonLink ? .waitingForGlasses : .disabled)
+                    } else if newDevice != previousDevice {
+                        if previousDevice != nil { self.endSession() }
+                        self.resetPhotoFailures()
+                        self.reconnectPolicy.reset()
+                        if let newDevice {
+                            self.observeDeviceHealth(deviceId: newDevice, wearables: wearables)
+                        }
+                        if self.wantsButtonLink, self.inputs == nil {
+                            Task { await self.startButtonLink() }
+                        }
                     }
                 }
             }
@@ -890,14 +1257,11 @@ final class GlassesManager: ObservableObject {
     private func setupStreamListeners(stream: MWDATCamera.Stream) {
         stateListenerToken = stream.statePublisher.listen { [weak self] state in
             Task { @MainActor in
-                guard let self, !self.isTakingPhoto else { return }   // the photo path drives the stream itself
+                guard let self, !self.isTakingPhoto else { return }
                 switch state {
-                case .streaming:
-                    self.isStreaming = true
-                case .stopped:
-                    self.isStreaming = false
-                default:
-                    break
+                case .streaming: self.isStreaming = true
+                case .stopped: self.isStreaming = false
+                default: break
                 }
             }
         }
@@ -918,39 +1282,35 @@ final class GlassesManager: ObservableObject {
                 let data = photoData.data
                 self?.lastPhotoData = data
                 self?.onPhotoCaptured?(data)
-                print("[GlassesManager] Stream photo captured: \(data.count) bytes")
+                AppLog.info(.glasses, "Stream photo captured: \(data.count) bytes")
             }
         }
 
         errorListenerToken = stream.errorPublisher.listen { [weak self] error in
             Task { @MainActor in
-                // The raw codec pauses by design when the app leaves the foreground and the SDK
-                // reports that as a scary error — only surface errors seen in the foreground.
-                if UIApplication.shared.applicationState == .active {
-                    self?.errorMessage = error.localizedDescription
+                guard let self else { return }
+                AppLog.error(.glasses, "Stream error: \(error)")
+                switch error {
+                case .thermalHot:
+                    self.onHealthWarning?("Kính đang quá nhiệt, camera tạm dừng để hạ nhiệt.")
+                case .batteryLow, .peakPowerLimit:
+                    self.onHealthWarning?("Pin kính yếu hoặc chạm giới hạn công suất.")
+                case .hingesClosed:
+                    AppLog.info(.glasses, "Glasses hinges closed during stream")
+                default:
+                    if UIApplication.shared.applicationState == .active {
+                        self.errorMessage = error.localizedDescription
+                    }
                 }
-                print("[GlassesManager] Stream error: \(error)")
             }
         }
     }
 
-    /// The DAT SDK logs its teardown reasons via OSLog; on session failure dump every
-    /// non-Apple subsystem line from the last `seconds` to stdout.
     private func dumpSDKLogs(since seconds: TimeInterval) {
-        do {
-            let store = try OSLogStore(scope: .currentProcessIdentifier)
-            let position = store.position(date: Date().addingTimeInterval(-seconds))
-            let entries = try store.getEntries(at: position)
-            print("[GlassesManager] ===== SDK log dump (last \(Int(seconds))s) =====")
-            for entry in entries {
-                guard let log = entry as? OSLogEntryLog else { continue }
-                let sub = log.subsystem
-                guard !sub.isEmpty, !sub.hasPrefix("com.apple") else { continue }
-                print("[SDKLOG] \(sub)/\(log.category) [\(log.level.rawValue)] \(log.composedMessage)")
-            }
-            print("[GlassesManager] ===== end SDK log dump =====")
-        } catch {
-            print("[GlassesManager] OSLogStore dump failed: \(error)")
+        let lines = AppLogStore.fetchSDKLogs(since: seconds)
+        AppLog.info(.glasses, "SDK log dump (\(lines.count) entries in last \(Int(seconds))s)")
+        for line in lines.prefix(40) {
+            AppLog.debug(.glasses, line)
         }
     }
 

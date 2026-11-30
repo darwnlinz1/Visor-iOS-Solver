@@ -97,8 +97,11 @@ enum SystemMetricsReader {
         guard task_threads(mach_task_self_, &threadList, &threadCount) == KERN_SUCCESS,
               let threads = threadList else { return 0 }
 
-        // task_threads allocates; we own the memory and must give it back.
+        // task_threads allocates both the array and one Mach send right per thread; release both.
         defer {
+            for index in 0..<Int(threadCount) {
+                mach_port_deallocate(mach_task_self_, threads[index])
+            }
             vm_deallocate(mach_task_self_,
                           vm_address_t(UInt(bitPattern: threads)),
                           vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride))
@@ -122,11 +125,13 @@ enum SystemMetricsReader {
     // MARK: - Battery
 
     private static func batteryLevel() -> Float? {
-        // Enabling monitoring is idempotent and cheap; without it the level reads -1.
-        if !UIDevice.current.isBatteryMonitoringEnabled {
-            UIDevice.current.isBatteryMonitoringEnabled = true
+        let read: () -> Float = {
+            if !UIDevice.current.isBatteryMonitoringEnabled {
+                UIDevice.current.isBatteryMonitoringEnabled = true
+            }
+            return UIDevice.current.batteryLevel
         }
-        let level = UIDevice.current.batteryLevel
+        let level: Float = Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
         return level < 0 ? nil : level
     }
 }

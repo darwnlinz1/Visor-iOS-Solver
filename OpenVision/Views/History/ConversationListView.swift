@@ -1,22 +1,20 @@
 // OpenVision - ConversationListView.swift
-// List of past conversations with search and delete
+// Vietnamese History tab (PLAN.md §4.5, T5.5, T6.3):
+// External photo loading, native `SegmentCardView` math rendering (no KaTeX), offline "Đọc lại",
+// and v2.1 "Tiếp tục hội thoại" (`seedHistory`).
 
 import SwiftUI
 
 struct ConversationListView: View {
-    // MARK: - Environment
-
     @EnvironmentObject var settingsManager: SettingsManager
-
-    // The single source of truth. The old version kept a local @State copy that was never
-    // even populated — History was permanently empty.
     @ObservedObject private var conversationManager = ConversationManager.shared
-
-    // MARK: - State
+    @Binding var selectedTab: MainTabView.Tab
 
     @State private var searchText: String = ""
 
-    // MARK: - Body
+    init(selectedTab: Binding<MainTabView.Tab> = .constant(.history)) {
+        _selectedTab = selectedTab
+    }
 
     var body: some View {
         NavigationStack {
@@ -27,35 +25,31 @@ struct ConversationListView: View {
                     conversationList
                 }
             }
-            .navigationTitle("History")
-            .searchable(text: $searchText, prompt: "Search conversations")
+            .navigationTitle("Lịch sử")
+            .searchable(text: $searchText, prompt: "Tìm trong lịch sử")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        // Fresh conversation: next exchange starts a new History entry with
-                        // no carried-over model context.
                         conversationManager.startNewConversation()
                         GeminiLiveService.shared.clearConversationHistory()
+                        selectedTab = .live
                     } label: {
                         Image(systemName: "plus")
                     }
+                    .accessibilityLabel("Bắt đầu hội thoại mới")
                 }
             }
         }
     }
 
-    // MARK: - Empty State
-
     private var emptyState: some View {
         VStack(spacing: 16) {
             Image(systemName: "bubble.left.and.bubble.right")
-                .font(.system(size: 60))
+                .font(.system(size: 56))
                 .foregroundColor(.secondary)
-
-            Text("No conversations yet")
+            Text("Chưa có hội thoại nào")
                 .font(.headline)
-
-            Text("Start a conversation with the AI assistant to see your history here.")
+            Text("Bấm nút chụp trên kính hoặc hỏi trong mục Trực tiếp để lưu lại lời giải tại đây.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -63,13 +57,11 @@ struct ConversationListView: View {
         }
     }
 
-    // MARK: - Conversation List
-
     private var conversationList: some View {
         List {
             ForEach(filteredConversations) { conversation in
                 NavigationLink {
-                    ConversationDetailView(conversation: conversation)
+                    ConversationDetailView(conversation: conversation, selectedTab: $selectedTab)
                 } label: {
                     ConversationRow(conversation: conversation)
                 }
@@ -79,25 +71,17 @@ struct ConversationListView: View {
         .listStyle(.plain)
     }
 
-    // MARK: - Filtered Conversations
-
     private var filteredConversations: [Conversation] {
         conversationManager.search(searchText)
     }
 
-    // MARK: - Methods
-
     private func deleteConversations(at offsets: IndexSet) {
-        // Resolve against the FILTERED list (offsets come from it), then delete via the
-        // manager so the removal persists.
         let targets = offsets.map { filteredConversations[$0] }
         for conversation in targets {
             conversationManager.deleteConversation(conversation)
         }
     }
 }
-
-// MARK: - Conversation Row
 
 struct ConversationRow: View {
     let conversation: Conversation
@@ -108,28 +92,23 @@ struct ConversationRow: View {
                 Text(conversation.title)
                     .font(.headline)
                     .lineLimit(1)
-
                 Spacer()
-
                 Text(conversation.lastActivityAt.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-
             if let lastMessage = conversation.messages.last {
-                Text(lastMessage.content)
+                Text(MathPrettyText.format(lastMessage.content))
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .lineLimit(2)
             }
-
-            HStack {
+            HStack(spacing: 10) {
                 Label("\(conversation.messages.count)", systemImage: "bubble.left")
                     .font(.caption)
                     .foregroundColor(.secondary)
-
                 if conversation.hasPhotos {
-                    Label("", systemImage: "photo")
+                    Label("Có ảnh", systemImage: "photo")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -139,10 +118,10 @@ struct ConversationRow: View {
     }
 }
 
-// MARK: - Conversation Detail View
-
 struct ConversationDetailView: View {
     let conversation: Conversation
+    @Binding var selectedTab: MainTabView.Tab
+    @ObservedObject private var readingEngine = ReadingEngine.shared
     @State private var resumed = false
 
     var body: some View {
@@ -159,14 +138,14 @@ struct ConversationDetailView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    // Continue this conversation: make it current (new messages append to it)
-                    // and reload its recent exchanges as the model's live context, so the next
-                    // "Ok Vision" follow-up picks up where it left off.
                     ConversationManager.shared.resumeConversation(conversation)
-                    GeminiLiveService.shared.seedHistory(from: conversation.messages.map { ($0.role == .user, $0.content) })
+                    GeminiLiveService.shared.seedHistory(
+                        from: conversation.messages.map { ($0.role == .user, $0.content, $0.reading) }
+                    )
                     resumed = true
+                    selectedTab = .live
                 } label: {
-                    Label(resumed ? "Resumed" : "Continue", systemImage: resumed ? "checkmark.circle" : "arrow.right.circle")
+                    Label(resumed ? "Đã mở lại" : "Tiếp tục", systemImage: resumed ? "checkmark.circle" : "arrow.right.circle")
                 }
                 .disabled(resumed)
             }
@@ -174,64 +153,69 @@ struct ConversationDetailView: View {
     }
 }
 
-// MARK: - Message Bubble
-
 struct MessageBubble: View {
     let message: Message
-    @State private var openSolution: SolutionItem?
-
-    /// Assistant replies with formulas or structure open in the rendered solution view.
-    private var hasRichSolution: Bool {
-        message.role == .assistant
-            && (message.content.contains("$") || message.content.contains("\\(") || message.content.contains("\\[")
-                || message.content.contains("```") || message.content.contains("\n|"))
-    }
+    @ObservedObject private var readingEngine = ReadingEngine.shared
 
     var body: some View {
-        HStack {
-            // User on the right, assistant on the left — same as the live transcript.
-            if message.role == .user {
-                Spacer(minLength: 40)
-            }
+        if message.role == .assistant, let reading = message.reading, !reading.segments.isEmpty {
+            let isCurrent = readingEngine.plan?.record == reading
+            SegmentCardView(
+                record: reading,
+                cardID: "hist-\(message.id.uuidString)-",
+                activeSegmentIndex: isCurrent ? readingEngine.currentSegmentIndex : nil,
+                activeSpokenPiece: isCurrent ? readingEngine.currentPieceText : nil,
+                activeWordRange: isCurrent ? readingEngine.currentWordRange : nil,
+                isReadingActive: isCurrent && readingEngine.state == .reading,
+                onSelectSegment: { idx in
+                    if isCurrent {
+                        readingEngine.jump(to: idx)
+                    } else {
+                        readingEngine.replay(record: reading, startingAt: idx)
+                    }
+                },
+                onReplay: { readingEngine.replay(record: reading) }
+            )
+        } else {
+            HStack {
+                if message.role == .user { Spacer(minLength: 40) }
+                VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 6) {
+                    if let data = ConversationManager.shared.photoData(for: message), let uiImage = UIImage(data: data) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: 220, maxHeight: 160)
+                            .cornerRadius(12)
+                            .clipped()
+                    }
+                    Text(MathPrettyText.format(message.content))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(message.role == .user ? AnyShapeStyle(Theme.buttonGradient) : AnyShapeStyle(Color(.systemGray5)))
+                        .foregroundColor(message.role == .user ? Color.black.opacity(0.9) : .primary)
+                        .cornerRadius(16)
 
-            VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 4) {
-                if let photoData = message.photoData, let uiImage = UIImage(data: photoData) {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: 220, maxHeight: 160)
-                        .cornerRadius(12)
-                        .clipped()
-                }
-
-                Text(message.content)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(message.role == .user ? AnyShapeStyle(Theme.buttonGradient) : AnyShapeStyle(Color(.systemGray5)))
-                    .foregroundColor(message.role == .user ? Color.black.opacity(0.9) : .primary)
-                    .cornerRadius(16)
-
-                HStack(spacing: 10) {
-                    Text(message.timestamp.formatted(date: .omitted, time: .shortened))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    if hasRichSolution {
-                        Button {
-                            openSolution = SolutionItem(markdown: message.content)
-                        } label: {
-                            Label("Xem công thức", systemImage: "function")
-                                .font(.caption2.weight(.semibold))
+                    HStack(spacing: 10) {
+                        Text(message.timestamp.formatted(date: .omitted, time: .shortened))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        if message.role == .assistant {
+                            Button {
+                                Task { @MainActor in
+                                    await AudioSessionManager.shared.ensurePlaybackRouteAsync(
+                                        preferGlasses: SettingsManager.shared.settings.preferGlassesMic
+                                    )
+                                    TTSService.shared.speak(message.content)
+                                }
+                            } label: {
+                                Label("Đọc lại", systemImage: "speaker.wave.2.fill")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundColor(Theme.accent)
                         }
-                        .foregroundColor(Theme.accent)
                     }
                 }
-            }
-            .sheet(item: $openSolution) { item in
-                SolutionSheet(markdown: item.markdown)
-            }
-
-            if message.role == .assistant {
-                Spacer(minLength: 40)
+                if message.role == .assistant { Spacer(minLength: 40) }
             }
         }
     }

@@ -1,13 +1,83 @@
 // OpenVision - TTSService.swift
-// Text-to-speech service using AVSpeechSynthesizer
+// Self-healing text-to-speech service using AVSpeechSynthesizer + VietMathSpeech
+// (PLAN.md T3.3, T5.1, N4, N5, §14.2 Pillar 2 & 3).
+//
+// Key v3.0 guarantees:
+// 1. Self-healing synthesizer: `synthesizer` is recreated (`rebuildSynthesizer`) whenever the 4.5s
+//    `didStart` watchdog detects an iOS AudioQueue `-66680` / `speechd` hang OR when
+//    `mediaServicesWereResetNotification` fires, and the stalled utterance is RETRIED (up to 2x).
+// 2. Strict Priority Separation: status cues ("đang chụp", "đang gửi ảnh", "Agent đang phân tích")
+//    run in a dedicated low-priority lane and NEVER call `stop()` on an active or starting answer.
+// 3. Delivery ACK: reports whether audio actually started on Bluetooth glasses vs phone or recovered.
 
 import AVFoundation
 import Foundation
+import UIKit
 
-/// Speaks Gemini's SPOKEN channel through the glasses: each sentence in its own language's voice
-/// (Vietnamese or English), with leftover math symbols read as words.
+/// Outcome of delivering an utterance to the speech engine.
+enum SpeechDeliveryResult: Equatable, Sendable {
+    case idle
+    case deliveredOnGlasses
+    case deliveredOnPhone
+    case recoveredAfterRebuild(attempts: Int)
+    case failedAudioBlocked(errorCode: Int?)
+    case failedStalledAfterRetries
+}
+
+/// Abstraction over `AVSpeechSynthesizer` so `ReadingEngine` can be tested deterministically.
 @MainActor
-final class TTSService: NSObject, ObservableObject {
+protocol SpeechSynthesizing: AnyObject {
+    var isSpeaking: Bool { get }
+    var isPaused: Bool { get }
+    var onUtteranceFinished: (() -> Void)? { get set }
+    var onWordRange: ((NSRange, String) -> Void)? { get set }
+    var onPauseChanged: ((Bool) -> Void)? { get set }
+
+    func speakPiece(_ utterance: ScheduledUtterance)
+    func pause()
+    func continueSpeaking()
+    func stop()
+}
+
+/// Low-level driver abstraction around `AVSpeechSynthesizer` so self-healing rebuild & retry logic
+/// can be verified deterministically in unit tests without waiting on real audio hardware.
+@MainActor
+protocol SpeechBackendDriver: AnyObject {
+    var delegate: AVSpeechSynthesizerDelegate? { get set }
+    func speak(_ utterance: AVSpeechUtterance)
+    @discardableResult func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool
+    @discardableResult func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool
+    @discardableResult func continueSpeaking() -> Bool
+}
+
+@MainActor
+private final class SystemSpeechBackendDriver: SpeechBackendDriver {
+    private let synthesizer = AVSpeechSynthesizer()
+
+    var delegate: AVSpeechSynthesizerDelegate? {
+        get { synthesizer.delegate }
+        set { synthesizer.delegate = newValue }
+    }
+
+    func speak(_ utterance: AVSpeechUtterance) {
+        synthesizer.speak(utterance)
+    }
+
+    @discardableResult func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool {
+        synthesizer.stopSpeaking(at: boundary)
+    }
+
+    @discardableResult func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool {
+        synthesizer.pauseSpeaking(at: boundary)
+    }
+
+    @discardableResult func continueSpeaking() -> Bool {
+        synthesizer.continueSpeaking()
+    }
+}
+
+@MainActor
+final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     // MARK: - Singleton
 
     static let shared = TTSService()
@@ -15,50 +85,140 @@ final class TTSService: NSObject, ObservableObject {
     // MARK: - Published State
 
     @Published var isSpeaking: Bool = false
+    @Published var isPaused: Bool = false
+    @Published private(set) var lastDeliveryResult: SpeechDeliveryResult = .idle
+    @Published private(set) var synthesizerRebuildCount: Int = 0
 
     // MARK: - Callbacks
 
-    /// Called when speech starts
     var onSpeechStarted: (() -> Void)?
-
-    /// Called when speech ends
     var onSpeechEnded: (() -> Void)?
+    var onUtteranceFinished: (() -> Void)?
+    var onWordRange: ((NSRange, String) -> Void)?
+    var onPauseChanged: ((Bool) -> Void)?
 
-    // MARK: - Speech Synthesizer
+    /// Optional hook invoked during stall recovery so `AudioSessionManager` can re-verify the glasses route.
+    var onNeedAudioRouteRecovery: (() async -> AudioRouteVerification)?
 
-    private let synthesizer = AVSpeechSynthesizer()
+    // MARK: - Self-healing synthesizer driver
 
-    // MARK: - Streaming state
+    private var driverFactory: @MainActor () -> any SpeechBackendDriver
+    private var driver: any SpeechBackendDriver
 
-    /// Utterances enqueued but not yet finished. `isSpeaking` only drops to false when this
-    /// hits 0 AND no more chunks are coming — so it doesn't flap between queued sentences.
+    /// Watchdog duration before treating `didStart` silence as a stalled `AVSpeechSynthesizer` (`-66680`).
+    var startWatchdogSeconds: TimeInterval = 4.5
+    /// Maximum automatic rebuild + replay attempts for one stalled utterance before advancing.
+    var maxRecoveryRetries: Int = 2
+
+    // MARK: - Queue state
+
+    private struct TrackedItem {
+        let id: ObjectIdentifier
+        let isPiece: Bool
+        let isStatusCue: Bool
+        let preDelay: TimeInterval
+        let replaySpec: ReplaySpec
+        var retryCount: Int
+    }
+
+    private struct ReplaySpec {
+        let text: String
+        let vietnamese: Bool
+        let rate: Float
+        let preDelay: TimeInterval
+        let postDelay: TimeInterval
+        let isPiece: Bool
+        let isStatusCue: Bool
+    }
+
     var pendingUtterances: Int { activeUtterances.count }
 
-    /// The utterances of the current reply. Tracked by identity, not a counter: `stop()` cancels
-    /// the old ones, but their didCancel callbacks arrive later — with a counter they ate into the
-    /// count of the NEXT reply and ended it early (barge-in unpaused while still speaking).
+    /// True while a real answer (ReadingEngine or direct `speak`/`beginStreaming`) owns speech output.
+    /// Status cues check this synchronously and NEVER call `stop()` while true (fixes P0-8 race).
+    var isAnswerLaneActive: Bool {
+        streamingActive || !answerUtterances.isEmpty || !pieceUtterances.isEmpty
+    }
+
     private var activeUtterances = Set<ObjectIdentifier>()
+    private var answerUtterances = Set<ObjectIdentifier>()
+    private var pieceUtterances = Set<ObjectIdentifier>()
+    private var statusCueUtterances = Set<ObjectIdentifier>()
+    private var queuedItems: [TrackedItem] = []
+    private var startedUtterances = Set<ObjectIdentifier>()
+    private var startWatchdogs: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    /// The language of the reply being spoken (nil until known). Sentences that carry no language
-    /// of their own ("x = 2.", "B.") are read in it, so a Vietnamese answer isn't interrupted by
-    /// a math line in the English voice.
     private var replyIsVietnamese: Bool?
-
-    /// True while a streamed reply is still being fed sentence-by-sentence. Keeps `isSpeaking`
-    /// latched even if the audio queue momentarily drains faster than the LLM produces text.
     private var streamingActive = false
+
+    static let bluetoothLeadIn: TimeInterval = 0.3
+
+    // MARK: - Initialization
+
+    private convenience override init() {
+        self.init(driverFactory: { SystemSpeechBackendDriver() }, observeSystemNotifications: true)
+    }
+
+    /// Testable initializer allowing deterministic fake drivers and fast watchdog timeouts.
+    init(
+        driverFactory: @escaping @MainActor () -> any SpeechBackendDriver,
+        observeSystemNotifications: Bool = false
+    ) {
+        self.driverFactory = driverFactory
+        self.driver = driverFactory()
+        super.init()
+        self.driver.delegate = self
+
+        if observeSystemNotifications {
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    Self.invalidateVoiceCache()
+                }
+            }
+        }
+    }
+
+    /// Rebuilds the underlying `AVSpeechSynthesizer` instance after an AudioQueue `-66680` stall
+    /// or `AVAudioSession.mediaServicesWereResetNotification`.
+    func rebuildSynthesizer(reason: String) {
+        AppLog.warning(.tts, "Rebuilding AVSpeechSynthesizer (reason=\(reason), totalRebuilds=\(synthesizerRebuildCount + 1))")
+        driver.delegate = nil
+        _ = driver.stopSpeaking(at: .immediate)
+        driver = driverFactory()
+        driver.delegate = self
+        synthesizerRebuildCount += 1
+    }
+
+    /// Called by `AudioSessionManager.onMediaServicesReset` to recover any in-flight answer seamlessly.
+    func handleMediaServicesReset() {
+        let headToReplay = queuedItems.first(where: { !$0.isStatusCue })
+        cancelAllWatchdogs()
+        activeUtterances.removeAll()
+        answerUtterances.removeAll()
+        pieceUtterances.removeAll()
+        statusCueUtterances.removeAll()
+        queuedItems.removeAll()
+        startedUtterances.removeAll()
+        rebuildSynthesizer(reason: "mediaServicesWereReset")
+
+        if let head = headToReplay {
+            enqueueReplay(head.replaySpec, retryCount: head.retryCount + 1)
+        } else {
+            isSpeaking = false
+            isPaused = false
+        }
+    }
 
     // MARK: - Voice Selection
 
-    /// Auto-detect Vietnamese characters or math keywords in the text
     nonisolated static func containsVietnamese(_ text: String) -> Bool {
         let vietnamesePattern = "[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴĐ]"
         if text.range(of: vietnamesePattern, options: .regularExpression) != nil {
             return true
         }
-        // Vietnamese typed without diacritics. Single words are matched as WHOLE words — as
-        // substrings, "tru" made "true"/"structure" Vietnamese and an English answer was read
-        // in the Vietnamese voice.
         let lower = text.lowercased()
         let words = Set(lower.split(whereSeparator: { !$0.isLetter }).map(String.init))
         let viWords: Set<String> = ["nghiem", "bang", "chia", "nhan", "cong", "tru"]
@@ -66,45 +226,51 @@ final class TTSService: NSObject, ObservableObject {
         return !words.isDisjoint(with: viWords) || viPhrases.contains { lower.contains($0) }
     }
 
-    // MARK: - Spoken Audio Cleaning (Visor parity)
+    // MARK: - Spoken Audio Cleaning (Safety net AFTER VietMathSpeech — fixes N4)
 
-    /// Clean LaTeX formulas, markdown, and lingering tags before speech synthesis.
-    /// `@inline(never)`: Blueprint checklist test 6 verifies this symbol is present in the
-    /// Release Mach-O; with a single caller the optimizer would otherwise inline it away.
+    /// `@inline(never)`: Blueprint checklist test 6 verifies this symbol in the Release Mach-O.
     @inline(never)
     static func cleanSpokenAudio(_ text: String) -> String {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        s = s.replacingOccurrences(of: #"(?i)^\s*[-*•]?\s*(?:\[?(?:SPOKEN|DISPLAY)\]?)\s*:?\s*"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"(?i)\b(?:SPOKEN|DISPLAY)\b\s*:"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"^[:\s\-*#]+"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"\*{1,3}([^*]+)\*{1,3}"#, with: "$1", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"`{1,3}[^`]*`{1,3}"#, with: "", options: .regularExpression)
+        guard !s.isEmpty else { return "" }
+        // Only strip **bold** / ***bold-italic*** markers; NEVER strip single '*' between operands like "2*3*4" (N4).
+        s = s.replacingOccurrences(of: #"\*{2,3}([^*]+)\*{2,3}"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"`{1,3}([^`]*)`{1,3}"#, with: "$1", options: .regularExpression)
         s = s.replacingOccurrences(of: #"#{1,6}\s*"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"\\[a-zA-Z]+"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"[\$\{\}\[\]\\]"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"[\$\{\}\\\^_]"#, with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// True when a sentence says nothing about its language: no Vietnamese and fewer than two
-    /// real words ("x = 2.", "B.", "3,5 cm."). Such sentences follow the reply's language.
+    /// Pure pipeline (T3.3): runs `VietMathSpeech.render` FIRST, passes every `.words` piece
+    /// through `cleanSpokenAudio`, and attaches `.pause(ms)` to the preceding piece's `delayAfter`.
+    static func spokenPieces(
+        for text: String,
+        vietnamese: Bool,
+        style: MathReadingStyle = .default
+    ) -> [(text: String, delayAfter: TimeInterval)] {
+        let rendered = VietMathSpeech.render(text, vietnamese: vietnamese, style: style)
+        var result: [(text: String, delayAfter: TimeInterval)] = []
+        for piece in rendered {
+            switch piece {
+            case .words(let raw, _):
+                let cleaned = cleanSpokenAudio(raw)
+                guard !cleaned.isEmpty else { continue }
+                result.append((text: cleaned, delayAfter: 0))
+            case .pause(let ms):
+                guard ms > 0, !result.isEmpty else { continue }
+                result[result.count - 1].delayAfter += TimeInterval(ms) / 1000.0
+            }
+        }
+        return result
+    }
+
     nonisolated static func isLanguageNeutral(_ text: String) -> Bool {
         guard !containsVietnamese(text) else { return false }
         let words = text.split(whereSeparator: { !$0.isLetter }).filter { $0.count >= 3 }
         return words.count < 2
     }
 
-    /// The language a sentence is read in: its own when it has one, else the reply's.
-    private func sentenceIsVietnamese(_ text: String) -> Bool {
-        if Self.isLanguageNeutral(text) {
-            return replyIsVietnamese ?? SolverIntent.speaksVietnamese
-        }
-        let vietnamese = Self.containsVietnamese(text)
-        if replyIsVietnamese == nil { replyIsVietnamese = vietnamese }
-        return vietnamese
-    }
-
-    /// Voice for one language — the chosen voice, else the best installed one.
     private func voice(vietnamese: Bool) -> AVSpeechSynthesisVoice? {
         let settings = SettingsManager.shared.settings
         if vietnamese {
@@ -117,7 +283,6 @@ final class TTSService: NSObject, ObservableObject {
         return Self.bestVoice(for: "en-US")
     }
 
-    /// The voice for one sentence: the chosen (or best installed) voice of the sentence's language.
     static func voice(forText text: String, vietnamese: AVSpeechSynthesisVoice? = nil,
                       english: AVSpeechSynthesisVoice? = nil) -> AVSpeechSynthesisVoice? {
         if containsVietnamese(text) {
@@ -128,11 +293,8 @@ final class TTSService: NSObject, ObservableObject {
         return bestVoice(for: "en-US")
     }
 
-    /// Highest-quality installed voice for a language (Premium > Enhanced > Default), so a
-    /// downloaded enhanced Vietnamese/English voice is used automatically.
     static func bestVoice(for language: String) -> AVSpeechSynthesisVoice? {
         if let cached = bestVoiceCache[language] { return cached }
-        // Only upgraded (enhanced/premium), non-novelty voices compete; otherwise the system default.
         let upgraded = AVSpeechSynthesisVoice.speechVoices().filter {
             $0.language == language && $0.quality != .default && !$0.voiceTraits.contains(.isNoveltyVoice)
         }
@@ -142,73 +304,65 @@ final class TTSService: NSObject, ObservableObject {
         return voice
     }
 
-    /// Per-language pick, so streaming sentence-by-sentence doesn't rescan the voice list.
     private static var bestVoiceCache: [String: AVSpeechSynthesisVoice] = [:]
 
-    /// Get all available voices for a language
+    static func invalidateVoiceCache() {
+        bestVoiceCache.removeAll()
+    }
+
     static func availableVoices(for languageCode: String = "en") -> [AVSpeechSynthesisVoice] {
-        return AVSpeechSynthesisVoice.speechVoices()
+        AVSpeechSynthesisVoice.speechVoices()
             .filter { $0.language.hasPrefix(languageCode) }
             .sorted { v1, v2 in
-                // Sort by quality (premium first), then by name
-                if v1.quality != v2.quality {
-                    return v1.quality.rawValue > v2.quality.rawValue
-                }
+                if v1.quality != v2.quality { return v1.quality.rawValue > v2.quality.rawValue }
                 return v1.name < v2.name
             }
     }
 
-    /// Get display name for a voice quality
     static func qualityDisplayName(_ quality: AVSpeechSynthesisVoiceQuality) -> String {
         switch quality {
-        case .default: return "Default"
-        case .enhanced: return "Enhanced"
-        case .premium: return "Premium"
-        @unknown default: return "Unknown"
+        case .default: return "Mặc định"
+        case .enhanced: return "Nâng cao (Enhanced)"
+        case .premium: return "Cao cấp (Premium)"
+        @unknown default: return "Không rõ"
         }
     }
 
-    // MARK: - Initialization
+    // MARK: - Speak (Answer / Notice Lane)
 
-    private override init() {
-        super.init()
-        synthesizer.delegate = self
-    }
-
-    // MARK: - Speak
-
-    /// Speak text (single-shot: replaces anything currently playing). Queued sentence by
-    /// sentence, so a reply mixing Vietnamese and English is read with the right voice for each.
-    func speak(_ text: String) {
+    func speak(_ text: String, languageCode: String? = nil) {
         stop()
         let cleaned = Self.cleanSpokenAudio(text)
-        if !Self.isLanguageNeutral(cleaned) { replyIsVietnamese = Self.containsVietnamese(cleaned) }
+        guard !cleaned.isEmpty else { return }
+        if let languageCode {
+            replyIsVietnamese = languageCode.lowercased().hasPrefix("vi")
+        } else if !Self.isLanguageNeutral(cleaned) {
+            replyIsVietnamese = Self.containsVietnamese(cleaned)
+        } else {
+            replyIsVietnamese = SolverIntent.speaksVietnamese
+        }
         let sentences = TextChunking.sentences(text)
         for sentence in sentences.isEmpty ? [text] : sentences {
-            enqueue(sentence)
+            enqueueAnswerText(sentence)
         }
     }
 
-    // MARK: - Streaming (sentence-by-sentence)
-
-    /// Begin a streamed reply. Clears the queue and latches `isSpeaking` true so the recognizer
-    /// stays paused across the gaps between sentences while the LLM is still generating.
-    func beginStreaming() {
+    func beginStreaming(languageCode: String? = nil) {
         stop()
+        if let languageCode {
+            replyIsVietnamese = languageCode.lowercased().hasPrefix("vi")
+        }
         streamingActive = true
         isSpeaking = true
         onSpeechStarted?()
     }
 
-    /// Enqueue one sentence without interrupting what's already queued. AVSpeechSynthesizer plays
-    /// queued utterances back-to-back, so this pipelines speech behind the LLM as it streams.
     func speakChunk(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        enqueue(trimmed)
+        enqueueAnswerText(trimmed)
     }
 
-    /// Signal that no more sentences are coming. Releases the latch once the queue drains.
     func endStreaming() {
         streamingActive = false
         if pendingUtterances == 0 {
@@ -217,51 +371,319 @@ final class TTSService: NSObject, ObservableObject {
         }
     }
 
-    /// Lead-in silence before the first sentence of a reply: Bluetooth speakers drop the first
-    /// few hundred milliseconds of audio after silence, which clipped the start of answers.
-    static let bluetoothLeadIn: TimeInterval = 0.3
+    // MARK: - Low-Priority Status Cue Lane (NEVER kills an active answer!)
 
-    /// Build an utterance with the right voice and hand it to the synthesizer's queue.
-    private func enqueue(_ text: String) {
-        let cleaned = Self.cleanSpokenAudio(text)
-        guard !cleaned.isEmpty else { return }
-        let vietnamese = sentenceIsVietnamese(cleaned)
-        let spoken = SpokenMath.normalize(cleaned, vietnamese: vietnamese)
-        guard !spoken.isEmpty else { return }
-        let utterance = AVSpeechUtterance(string: spoken)
-        utterance.voice = voice(vietnamese: vietnamese)
-        utterance.rate = min(max(SettingsManager.shared.settings.speechRate, AVSpeechUtteranceMinimumSpeechRate),
-                             AVSpeechUtteranceMaximumSpeechRate)
-        utterance.pitchMultiplier = 1.0
-        utterance.volume = 1.0
-        if activeUtterances.isEmpty {
-            utterance.preUtteranceDelay = Self.bluetoothLeadIn
+    /// Speaks a short real-time pipeline status cue ("Đang chụp ảnh từ kính", "Đã gửi ảnh xong, Agent đang phân tích", …).
+    /// Guaranteed NEVER to interrupt an active or starting answer.
+    @discardableResult
+    func speakStatusCue(_ text: String, replacePreviousCue: Bool = true) -> Bool {
+        // Hard priority gate: status cues NEVER step on an active answer!
+        guard !isAnswerLaneActive else {
+            AppLog.debug(.tts, "Skipped status cue because answer lane is active: \(text)")
+            return false
         }
-        activeUtterances.insert(ObjectIdentifier(utterance))
-        isSpeaking = true
-        synthesizer.speak(utterance)
+        let cleaned = Self.cleanSpokenAudio(text)
+        guard !cleaned.isEmpty else { return false }
+
+        if replacePreviousCue && !statusCueUtterances.isEmpty {
+            stopStatusCuesOnly()
+        }
+
+        let vietnamese = Self.containsVietnamese(cleaned) || SolverIntent.speaksVietnamese
+        let settings = SettingsManager.shared.settings
+        let rate = min(max(settings.clampedSpeechRate + 0.03, 0.48), 0.56)
+        let preDelay: TimeInterval = activeUtterances.isEmpty ? Self.bluetoothLeadIn : 0
+        let spec = ReplaySpec(
+            text: cleaned,
+            vietnamese: vietnamese,
+            rate: rate,
+            preDelay: preDelay,
+            postDelay: 0.12,
+            isPiece: false,
+            isStatusCue: true
+        )
+        enqueueSpec(spec, retryCount: 0)
+        return true
     }
 
-    /// Stop speaking and clear the queue.
+    /// Stops only low-priority status cues (used when a newer status cue replaces an older one,
+    /// or right before an answer begins). Never touches answer utterances.
+    func stopStatusCuesOnly() {
+        guard !statusCueUtterances.isEmpty, !isAnswerLaneActive else { return }
+        cancelAllWatchdogs()
+        activeUtterances.removeAll()
+        statusCueUtterances.removeAll()
+        queuedItems.removeAll()
+        startedUtterances.removeAll()
+        _ = driver.stopSpeaking(at: .immediate)
+        isSpeaking = false
+        isPaused = false
+    }
+
+    /// Queues a short lead-in announcement ("Agent đang phản hồi.") directly ahead of the first
+    /// answer piece WITHOUT calling `stop()` on the answer queue.
+    func enqueueAnswerLeadIn(_ text: String, languageCode: String) {
+        let cleaned = Self.cleanSpokenAudio(text)
+        guard !cleaned.isEmpty else { return }
+        let vietnamese = languageCode.lowercased().hasPrefix("vi")
+        let settings = SettingsManager.shared.settings
+        let rate = min(max(settings.clampedSpeechRate + 0.03, 0.48), 0.56)
+        let preDelay: TimeInterval = activeUtterances.isEmpty ? Self.bluetoothLeadIn : 0
+        let spec = ReplaySpec(
+            text: cleaned,
+            vietnamese: vietnamese,
+            rate: rate,
+            preDelay: preDelay,
+            postDelay: 0.18,
+            isPiece: false,
+            isStatusCue: false
+        )
+        enqueueSpec(spec, retryCount: 0)
+    }
+
+    // MARK: - ReadingEngine per-piece playback (T5.1)
+
+    func speakPiece(_ scheduled: ScheduledUtterance) {
+        let safeText = Self.cleanSpokenAudio(scheduled.text)
+        guard !safeText.isEmpty else {
+            onUtteranceFinished?()
+            return
+        }
+        // Preempt any lingering status cue seamlessly when the real answer starts.
+        if !statusCueUtterances.isEmpty && !isAnswerLaneActive {
+            stopStatusCuesOnly()
+        }
+        let vietnamese = scheduled.languageCode.lowercased().hasPrefix("vi")
+        replyIsVietnamese = vietnamese
+        let spec = ReplaySpec(
+            text: safeText,
+            vietnamese: vietnamese,
+            rate: min(max(scheduled.rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate),
+            preDelay: max(0, scheduled.preDelay),
+            postDelay: max(0, scheduled.postDelay),
+            isPiece: true,
+            isStatusCue: false
+        )
+        enqueueSpec(spec, retryCount: 0)
+    }
+
+    // MARK: - Internal enqueue & watchdog recovery
+
+    private func enqueueAnswerText(_ text: String) {
+        let vietnamese: Bool
+        if let locked = replyIsVietnamese {
+            vietnamese = locked
+        } else if !Self.isLanguageNeutral(text) {
+            let detected = Self.containsVietnamese(text)
+            replyIsVietnamese = detected
+            vietnamese = detected
+        } else {
+            vietnamese = SolverIntent.speaksVietnamese
+        }
+
+        let settings = SettingsManager.shared.settings
+        let pieces = Self.spokenPieces(for: text, vietnamese: vietnamese, style: settings.mathReadingStyle)
+        guard !pieces.isEmpty else { return }
+
+        let baseRate = min(max(settings.clampedSpeechRate, AVSpeechUtteranceMinimumSpeechRate),
+                           AVSpeechUtteranceMaximumSpeechRate)
+
+        for piece in pieces {
+            let spec = ReplaySpec(
+                text: piece.text,
+                vietnamese: vietnamese,
+                rate: baseRate,
+                preDelay: activeUtterances.isEmpty ? Self.bluetoothLeadIn : 0,
+                postDelay: max(0, piece.delayAfter),
+                isPiece: false,
+                isStatusCue: false
+            )
+            enqueueSpec(spec, retryCount: 0)
+        }
+    }
+
+    private func enqueueSpec(_ spec: ReplaySpec, retryCount: Int) {
+        let utterance = AVSpeechUtterance(string: spec.text)
+        utterance.voice = voice(vietnamese: spec.vietnamese)
+        utterance.rate = spec.rate
+        utterance.pitchMultiplier = 1.0
+        utterance.volume = 1.0
+        utterance.preUtteranceDelay = spec.preDelay
+        utterance.postUtteranceDelay = spec.postDelay
+
+        let id = ObjectIdentifier(utterance)
+        let wasIdle = !isSpeaking
+        let shouldArmWatchdog = queuedItems.isEmpty
+
+        activeUtterances.insert(id)
+        if spec.isStatusCue {
+            statusCueUtterances.insert(id)
+        } else if spec.isPiece {
+            pieceUtterances.insert(id)
+        } else {
+            answerUtterances.insert(id)
+        }
+
+        let item = TrackedItem(
+            id: id,
+            isPiece: spec.isPiece,
+            isStatusCue: spec.isStatusCue,
+            preDelay: spec.preDelay,
+            replaySpec: spec,
+            retryCount: retryCount
+        )
+        queuedItems.append(item)
+        isSpeaking = true
+        isPaused = false
+        if wasIdle { onSpeechStarted?() }
+        if shouldArmWatchdog {
+            armStartWatchdog(for: item)
+        }
+        driver.speak(utterance)
+    }
+
+    private func enqueueReplay(_ spec: ReplaySpec, retryCount: Int) {
+        enqueueSpec(spec, retryCount: retryCount)
+    }
+
+    private func armStartWatchdog(for item: TrackedItem) {
+        let waitSeconds = max(0.05, startWatchdogSeconds) + max(0, item.preDelay)
+        let id = item.id
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            guard self.activeUtterances.contains(id), !self.startedUtterances.contains(id) else { return }
+            await self.recoverStalledUtterance(id)
+        }
+        startWatchdogs[id] = task
+    }
+
+    private func cancelWatchdog(for id: ObjectIdentifier) {
+        startWatchdogs.removeValue(forKey: id)?.cancel()
+    }
+
+    private func cancelAllWatchdogs() {
+        for (_, task) in startWatchdogs { task.cancel() }
+        startWatchdogs.removeAll()
+    }
+
+    private func armNextHeadWatchdog() {
+        guard let head = queuedItems.first else { return }
+        guard !startedUtterances.contains(head.id), startWatchdogs[head.id] == nil else { return }
+        armStartWatchdog(for: head)
+    }
+
+    /// Self-healing recovery when `didStart` never fires (iOS AudioQueue `-66680` / wedged `speechd`):
+    /// rebuilds `AVSpeechSynthesizer`, re-verifies the audio route, and replays the exact stalled item.
+    private func recoverStalledUtterance(_ id: ObjectIdentifier) async {
+        cancelWatchdog(for: id)
+        guard let stalledIndex = queuedItems.firstIndex(where: { $0.id == id }) else { return }
+        let stalled = queuedItems[stalledIndex]
+
+        // Status cues are ephemeral — drop without rebuilding unless it's a real answer.
+        if stalled.isStatusCue {
+            AppLog.warning(.tts, "Status cue didStart timed out — dropping ephemeral cue")
+            removeTracking(for: id)
+            if activeUtterances.isEmpty && !streamingActive {
+                isSpeaking = false
+                isPaused = false
+                onSpeechEnded?()
+            } else {
+                armNextHeadWatchdog()
+            }
+            return
+        }
+
+        if stalled.retryCount < maxRecoveryRetries {
+            let nextAttempt = stalled.retryCount + 1
+            AppLog.error(.tts, "AVSpeechSynthesizer didStart watchdog fired — rebuilding synthesizer & retrying (\(nextAttempt)/\(maxRecoveryRetries))")
+
+            // Snapshot any queued items behind this one so they are preserved on the fresh synthesizer.
+            let remainingSpecs = queuedItems.dropFirst(stalledIndex + 1).map(\.replaySpec)
+            cancelAllWatchdogs()
+            activeUtterances.removeAll()
+            answerUtterances.removeAll()
+            pieceUtterances.removeAll()
+            statusCueUtterances.removeAll()
+            queuedItems.removeAll()
+            startedUtterances.removeAll()
+
+            rebuildSynthesizer(reason: "didStart_watchdog_attempt_\(nextAttempt)")
+
+            if let recoverRoute = onNeedAudioRouteRecovery {
+                let verification = await recoverRoute()
+                if verification.wasBlockedInBackground {
+                    lastDeliveryResult = .failedAudioBlocked(errorCode: verification.activationErrorCode)
+                }
+            }
+
+            enqueueReplay(stalled.replaySpec, retryCount: nextAttempt)
+            for tail in remainingSpecs {
+                enqueueSpec(tail, retryCount: 0)
+            }
+            return
+        }
+
+        AppLog.error(.tts, "Utterance still stalled after \(maxRecoveryRetries) synthesizer rebuilds — advancing queue")
+        lastDeliveryResult = .failedStalledAfterRetries
+        let wasPiece = stalled.isPiece
+        removeTracking(for: id)
+        rebuildSynthesizer(reason: "exhausted_stall_retries")
+        if activeUtterances.isEmpty && !streamingActive {
+            isSpeaking = false
+            isPaused = false
+            onSpeechEnded?()
+        } else {
+            armNextHeadWatchdog()
+        }
+        if wasPiece {
+            onUtteranceFinished?()
+        }
+    }
+
+    private func removeTracking(for id: ObjectIdentifier) {
+        cancelWatchdog(for: id)
+        startedUtterances.remove(id)
+        queuedItems.removeAll { $0.id == id }
+        activeUtterances.remove(id)
+        answerUtterances.remove(id)
+        pieceUtterances.remove(id)
+        statusCueUtterances.remove(id)
+    }
+
+    // MARK: - Playback control
+
     func stop() {
         let wasSpeaking = isSpeaking || !activeUtterances.isEmpty
-        // Forget the old utterances first: their didCancel callbacks then find nothing to end.
+        cancelAllWatchdogs()
         activeUtterances.removeAll()
+        answerUtterances.removeAll()
+        pieceUtterances.removeAll()
+        statusCueUtterances.removeAll()
+        queuedItems.removeAll()
+        startedUtterances.removeAll()
         replyIsVietnamese = nil
         streamingActive = false
-        synthesizer.stopSpeaking(at: .immediate)
+        _ = driver.stopSpeaking(at: .immediate)
         isSpeaking = false
+        isPaused = false
         if wasSpeaking { onSpeechEnded?() }
     }
 
-    /// Pause speaking
     func pause() {
-        synthesizer.pauseSpeaking(at: .word)
+        guard isSpeaking, !isPaused else { return }
+        if driver.pauseSpeaking(at: .word) {
+            isPaused = true
+            onPauseChanged?(true)
+        }
     }
 
-    /// Continue speaking
     func continueSpeaking() {
-        synthesizer.continueSpeaking()
+        guard isPaused else { return }
+        if driver.continueSpeaking() {
+            isPaused = false
+            onPauseChanged?(false)
+        }
     }
 }
 
@@ -269,13 +691,25 @@ final class TTSService: NSObject, ObservableObject {
 
 extension TTSService: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
         Task { @MainActor in
-            // The moment audio actually begins — the honest end of the wearer's wait. Marked here,
-            // not where the view model hands text over: hand-off-time marking excluded synthesis
-            // entirely, which made TTS TTFB structurally zero and perceived latency optimistic.
-            // First-wins per turn, and gated inside the collector on the turn having requested
-            // TTS, so later sentences and unrelated system utterances can't misattribute.
-            MetricsCollector.shared.markFirstAudio()
+            self.cancelWatchdog(for: id)
+            guard self.activeUtterances.contains(id) else { return }
+            self.startedUtterances.insert(id)
+
+            let item = self.queuedItems.first(where: { $0.id == id })
+            if item?.isStatusCue != true {
+                MetricsCollector.shared.markFirstAudio()
+                let retries = item?.retryCount ?? 0
+                if retries > 0 {
+                    self.lastDeliveryResult = .recoveredAfterRebuild(attempts: retries)
+                } else if AudioSessionManager.shared.currentDeliveryTarget.isBluetooth {
+                    self.lastDeliveryResult = .deliveredOnGlasses
+                } else {
+                    self.lastDeliveryResult = .deliveredOnPhone
+                }
+            }
+
             if !self.isSpeaking {
                 self.isSpeaking = true
                 self.onSpeechStarted?()
@@ -283,15 +717,44 @@ extension TTSService: AVSpeechSynthesizerDelegate {
         }
     }
 
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString characterRange: NSRange, utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
+        let spoken = utterance.speechString
+        Task { @MainActor in
+            guard self.pieceUtterances.contains(id) else { return }
+            self.onWordRange?(characterRange, spoken)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            self.isPaused = true
+            self.onPauseChanged?(true)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            self.isPaused = false
+            self.onPauseChanged?(false)
+        }
+    }
+
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor in
-            // An utterance of a reply that was already stopped: nothing of the current one ended.
-            guard self.activeUtterances.remove(id) != nil else { return }
-            // Only truly "done" when the queue is empty AND no more sentences are coming.
+            guard self.activeUtterances.contains(id) else { return }
+            let wasPiece = self.pieceUtterances.contains(id)
+            self.removeTracking(for: id)
+            if wasPiece {
+                self.onUtteranceFinished?()
+            }
             if self.activeUtterances.isEmpty && !self.streamingActive {
                 self.isSpeaking = false
+                self.isPaused = false
                 self.onSpeechEnded?()
+            } else {
+                self.armNextHeadWatchdog()
             }
         }
     }
@@ -299,72 +762,16 @@ extension TTSService: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor in
-            // stop() already forgot the utterances it cancelled (and reported the end).
-            guard self.activeUtterances.remove(id) != nil else { return }
+            guard self.activeUtterances.contains(id) else { return }
+            self.removeTracking(for: id)
             if self.activeUtterances.isEmpty {
                 self.streamingActive = false
                 self.isSpeaking = false
+                self.isPaused = false
                 self.onSpeechEnded?()
+            } else {
+                self.armNextHeadWatchdog()
             }
         }
-    }
-}
-
-// MARK: - Spoken math (pure, unit-testable)
-
-/// Reads math symbols that slipped into the SPOKEN channel as words in the answer's language, so
-/// the voice says "x bình phương bằng 4" instead of "x caret 2 equals sign 4". The system prompt
-/// already asks Gemini to spell math out; this is the safety net. Deliberately conservative:
-/// "1-5" (a range), "Ray-Ban" and plain prose dashes are left alone.
-enum SpokenMath {
-    private struct Words {
-        let squared, cubed, power, root, over, times, divided, notEqual, lessEqual, greaterEqual,
-            approx, less, greater, equals, plus, minus, negative, percent: String
-    }
-
-    private static let vietnamese = Words(
-        squared: "bình phương", cubed: "lập phương", power: "mũ", root: "căn", over: "phần",
-        times: "nhân", divided: "chia", notEqual: "khác", lessEqual: "nhỏ hơn hoặc bằng",
-        greaterEqual: "lớn hơn hoặc bằng", approx: "xấp xỉ", less: "nhỏ hơn", greater: "lớn hơn",
-        equals: "bằng", plus: "cộng", minus: "trừ", negative: "âm", percent: "phần trăm")
-
-    private static let english = Words(
-        squared: "squared", cubed: "cubed", power: "to the power of", root: "the square root of",
-        over: "over", times: "times", divided: "divided by", notEqual: "is not equal to",
-        lessEqual: "is less than or equal to", greaterEqual: "is greater than or equal to",
-        approx: "is approximately", less: "is less than", greater: "is greater than",
-        equals: "equals", plus: "plus", minus: "minus", negative: "negative", percent: "percent")
-
-    static func normalize(_ text: String, vietnamese isVietnamese: Bool) -> String {
-        let w = isVietnamese ? vietnamese : english
-        var s = text
-        func replace(_ pattern: String, _ template: String) {
-            s = s.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
-        }
-        replace(#"\^\s*2(?![0-9])"#, " \(w.squared)")
-        replace(#"\^\s*3(?![0-9])"#, " \(w.cubed)")
-        replace(#"\^\s*\(([^()]*)\)"#, " \(w.power) $1")
-        replace(#"\^\s*(-?[0-9A-Za-z]+)"#, " \(w.power) $1")
-        replace(#"²"#, " \(w.squared)")
-        replace(#"³"#, " \(w.cubed)")
-        replace(#"√\s*"#, "\(w.root) ")
-        replace(#"([0-9])\s*/\s*([0-9])"#, "$1 \(w.over) $2")
-        replace(#"\s*[×·∗]\s*"#, " \(w.times) ")
-        replace(#"\s*÷\s*"#, " \(w.divided) ")
-        replace(#"\s*≠\s*"#, " \(w.notEqual) ")
-        replace(#"\s*≤\s*"#, " \(w.lessEqual) ")
-        replace(#"\s*≥\s*"#, " \(w.greaterEqual) ")
-        replace(#"\s*≈\s*"#, " \(w.approx) ")
-        replace(#"\s+<\s+"#, " \(w.less) ")
-        replace(#"\s+>\s+"#, " \(w.greater) ")
-        replace(#"\s*=\s*"#, " \(w.equals) ")
-        replace(#"\s+\+\s+|(?<=[0-9A-Za-z)])\+(?=[0-9A-Za-z(])"#, " \(w.plus) ")
-        replace(#"([0-9)])\s+[-−]\s+([0-9(])"#, "$1 \(w.minus) $2")
-        replace(#"(^|[\s(])[-−]([0-9])"#, "$1\(w.negative) $2")
-        replace(#"([0-9])\s*%"#, "$1 \(w.percent)")
-        replace(#"π"#, " pi ")
-        replace(#"[_^]"#, " ")
-        replace(#"\s+"#, " ")
-        return s.trimmingCharacters(in: .whitespaces)
     }
 }

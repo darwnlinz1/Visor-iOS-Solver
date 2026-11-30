@@ -1,10 +1,8 @@
 // OpenVision - BlueprintPhotoLibraryE2ETests.swift
-// Checklist test 1 / lesson 6 against the REAL photo library: a photo that lands in Camera Roll
-// (what Meta View does after the temple shutter) is found by RecentPhotoScanner at full
-// resolution, and an old photo is not mistaken for "the one I just took".
-//
-// Needs full Photos access for the host app. CI grants it before the run
-// (scripts/e2e/run-simulator-tests.sh → grant_photos_access); without it these skip.
+// Real PhotoKit tests (PLAN.md B6 / T7.6 / N1):
+// - A glasses photo landing in a Meta / Ray-Ban album IS found and prepared upright for upload.
+// - A private iPhone photo outside any Meta/Ray-Ban album is NEVER leaked to Gemini.
+// - Old photos (> 120s) are rejected; repeated lookups hit cache fast.
 
 import XCTest
 import Photos
@@ -15,7 +13,6 @@ final class BlueprintPhotoLibraryE2ETests: XCTestCase {
 
     override func setUp() async throws {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        // Printed on every run so the CI log shows why these tests ran or skipped (PLAN.md N1).
         print("[BlueprintPhotoLibraryE2ETests] Photos authorization (.readWrite): \(status.rawValue) \(Self.name(of: status))")
         try XCTSkipUnless(status == .authorized,
                           "Photos access not granted (status \(status.rawValue) \(Self.name(of: status))); run via scripts/e2e/run-simulator-tests.sh")
@@ -32,22 +29,31 @@ final class BlueprintPhotoLibraryE2ETests: XCTestCase {
         }
     }
 
-    func testJustTakenGlassesPhotoIsFoundAndPreparedForUpload() async throws {
-        // A distinctive 12 MP frame (the Ray-Ban Meta Gen 2 sensor size).
+    func testJustTakenGlassesPhotoInMetaAlbumIsFoundAndPreparedForUpload() async throws {
         let photo = try XCTUnwrap(BlueprintSolverTests.jpeg(width: 4032, height: 3024))
-        try await Self.addToLibrary(photo, createdAt: Date())
+        try await Self.addToLibrary(photo, createdAt: Date(), albumTitle: "Meta View")
 
         let found = await RecentPhotoScanner.shared.fetchMostRecentPhoto(withinSeconds: SolverIntent.recentPhotoWindow)
-        let data = try XCTUnwrap(found, "the scanner must find a photo synced seconds ago")
+        let data = try XCTUnwrap(found, "the scanner must find a photo in the Meta View album")
         let info = try XCTUnwrap(PhotoPayload.imageInfo(data))
-        XCTAssertEqual(max(info.width, info.height), PhotoPayload.uploadMaxDimension, "12 MP prepared at 3072 px (Gemini 3's fixed image budget)")
-        XCTAssertEqual(info.orientation, 1, "upright pixels: the model may ignore EXIF rotation")
+        XCTAssertEqual(max(info.width, info.height), PhotoPayload.uploadMaxDimension)
+        XCTAssertEqual(info.orientation, 1)
+    }
+
+    func testPrivatePhotoOutsideMetaAlbumIsNeverReturned() async throws {
+        // Distinctive dimensions (1777x1333) placed only in general Recents, NOT a Meta album.
+        let privatePhoto = try XCTUnwrap(BlueprintSolverTests.jpeg(width: 1777, height: 1333))
+        try await Self.addToLibrary(privatePhoto, createdAt: Date().addingTimeInterval(2), albumTitle: nil)
+
+        if let found = await RecentPhotoScanner.shared.fetchMostRecentPhoto(withinSeconds: SolverIntent.recentPhotoWindow),
+           let info = PhotoPayload.imageInfo(found) {
+            XCTAssertNotEqual(info.width, 1777, "non-Meta album photos must never be attached (B6 privacy fix)")
+        }
     }
 
     func testAnOldPhotoIsNotTreatedAsTheOneJustTaken() async throws {
-        // Distinctive size so we can tell it apart from any other recent photo on the device.
         let stale = try XCTUnwrap(BlueprintSolverTests.jpeg(width: 1111, height: 777))
-        try await Self.addToLibrary(stale, createdAt: Date().addingTimeInterval(-600))
+        try await Self.addToLibrary(stale, createdAt: Date().addingTimeInterval(-600), albumTitle: "Meta View")
 
         if let found = await RecentPhotoScanner.shared.fetchMostRecentPhoto(withinSeconds: SolverIntent.recentPhotoWindow),
            let info = PhotoPayload.imageInfo(found) {
@@ -57,19 +63,53 @@ final class BlueprintPhotoLibraryE2ETests: XCTestCase {
 
     func testRepeatedLookupsUseThePrefetchedBytes() async throws {
         let photo = try XCTUnwrap(BlueprintSolverTests.jpeg(width: 4032, height: 3024))
-        try await Self.addToLibrary(photo, createdAt: Date())
+        try await Self.addToLibrary(photo, createdAt: Date(), albumTitle: "Meta View")
         let first = await RecentPhotoScanner.shared.fetchMostRecentPhoto()
         let started = Date()
         let second = await RecentPhotoScanner.shared.fetchMostRecentPhoto()
         XCTAssertEqual(first, second)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5, "the cached photo is returned without decoding again")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
     }
 
-    private static func addToLibrary(_ jpeg: Data, createdAt: Date) async throws {
+    private static func findOrCreateAlbum(named title: String) async throws -> PHAssetCollection {
+        let fetch = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        var existing: PHAssetCollection?
+        fetch.enumerateObjects { col, _, stop in
+            if col.localizedTitle == title {
+                existing = col
+                stop.pointee = true
+            }
+        }
+        if let existing { return existing }
+
+        var placeholderID: String?
+        try await PHPhotoLibrary.shared().performChanges {
+            let req = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+            placeholderID = req.placeholderForCreatedAssetCollection.localIdentifier
+        }
+        guard let id = placeholderID,
+              let created = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject else {
+            throw NSError(domain: "BlueprintPhotoLibraryE2ETests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create album \(title)"])
+        }
+        return created
+    }
+
+    private static func addToLibrary(_ jpeg: Data, createdAt: Date, albumTitle: String?) async throws {
+        let album: PHAssetCollection?
+        if let albumTitle {
+            album = try await findOrCreateAlbum(named: albumTitle)
+        } else {
+            album = nil
+        }
+
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, data: jpeg, options: nil)
             request.creationDate = createdAt
+            if let album, let placeholder = request.placeholderForCreatedAsset,
+               let albumChange = PHAssetCollectionChangeRequest(for: album) {
+                albumChange.addAssets([placeholder] as NSArray)
+            }
         }
     }
 }
