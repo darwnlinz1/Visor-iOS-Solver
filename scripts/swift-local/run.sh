@@ -14,7 +14,7 @@ ROOT="$PWD"
 WORK="${SWIFT_LOCAL_DIR:-$ROOT/../.swift-local/$(basename "$ROOT")}"
 FILTER="${1:-}"
 SRC_DIR="$ROOT/OpenVision/Services/Speech"
-PREFIXES=(VietMath AnswerFormat ReplyAssembler PromptV2 ReadingEngine ReadingCommand ReadingModel MathPretty)
+PREFIXES=(VietMath AnswerFormat ReplyAssembler PromptV2 ReadingEngine ReadingCommand ReadingModel MathPretty PipelineStatus)
 
 command -v swift >/dev/null || { echo "error: swift toolchain not found" >&2; exit 1; }
 shopt -s nullglob

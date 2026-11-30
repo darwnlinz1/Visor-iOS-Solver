@@ -121,6 +121,7 @@ enum BinaryOperator: String, Equatable, CaseIterable {
     case setMinus = "setminus"
     case perpendicular = "perp"
     case parallel = "parallel"
+    case notParallel = "nparallel"
     case similar = "sim"
     case congruent = "cong"
     case equivalent = "equiv"
@@ -136,7 +137,7 @@ enum BinaryOperator: String, Equatable, CaseIterable {
     var isRelation: Bool {
         switch self {
         case .equals, .notEqual, .less, .greater, .lessEqual, .greaterEqual, .approx, .elementOf,
-             .notElementOf, .subset, .superset, .perpendicular, .parallel, .similar, .congruent,
+             .notElementOf, .subset, .superset, .perpendicular, .parallel, .notParallel, .similar, .congruent,
              .equivalent, .tendsTo, .suchThat:
             return true
         default:
@@ -299,6 +300,17 @@ extension MathNode {
     /// Round brackets around more than an atom: (x + 1).
     var isCompoundGroup: Bool {
         if case .group(let x) = self { return !x.isAtomicTerm }
+        return false
+    }
+
+    /// Round brackets around a compound expression OR a signed term: `(x + 1)`, `(-5)`, `(-x)`.
+    var isGroupedBase: Bool {
+        if case .group(let x) = self {
+            if !x.isAtomicTerm { return true }
+            if case .unary(let op, _) = x, [.minus, .plus, .plusMinus, .minusPlus].contains(op) {
+                return true
+            }
+        }
         return false
     }
 
