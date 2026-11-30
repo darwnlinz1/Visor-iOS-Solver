@@ -1,20 +1,19 @@
-# PLAN.md v2.2: OpenVision iOS, trả lời hoàn toàn bằng giọng nói (dành cho coding agent)
+# PLAN.md v3.0: OpenVision iOS — Kết nối siêu ổn định, Thông báo tiến trình trực tiếp & Trả lời hoàn toàn bằng giọng nói
 
-> Cập nhật: 21/11/2026, bản v2, thay thế v1. Thay đổi so với v1:
-> - **Bỏ kênh DISPLAY** (lời giải LaTeX hiện trên iPhone). Mọi câu trả lời được **đọc qua loa kính**.
-> - Thêm: module đọc toán tiếng Việt, bộ máy đọc lời giải nhiều bước có chỉnh tốc độ, màn hình
->   "Trực tiếp" (hội thoại đang diễn ra), Cài đặt mới, công cụ gỡ lỗi, thiết kế lại giao diện.
-> - Phase 0–1 của v1 đã xong (PR #2). Việc còn lại của v1 (DAT 1.1.0, đường ảnh, nhận dạng giọng)
->   được giữ và đánh số lại (Phase 7–8).
+> Cập nhật: 01/12/2026, bản **v3.0** (mở rộng trên nền v2.2; giữ nguyên toàn bộ §0–§13 lịch sử, bổ sung **§14 Master Upgrade Plan v3.0**).
+> Bản v3.0 giữ nguyên ứng dụng **OpenVision** (không phải nhánh rebrand Reybain), tập trung xử lý triệt để:
+> - **Độ ổn định kết nối tối đa (60–100 lượt liên tục không câm loa kính):** nâng Meta DAT `1.0.1` → `1.1.0`, sửa Zombie Camera, mặc định chụp nhanh stream still + bảo vệ quá nhiệt, `AudioRouteGuardian` kiểm tra cổng output thực tế ngay trước khi đọc, `SessionBackgroundKeepAlive` chống lỗi iOS `561015905` và ngủ đông nền sau 30s, `Self-Healing TTSService` tự tái tạo `AVSpeechSynthesizer` & phát lại khi kẹt `-66680`, tuỳ chọn *Chỉ phát qua kính* + hàng đợi phát bù.
+> - **Thông báo tiến trình thời gian thực (giọng nói + giao diện):** hệ thống `PipelineStatus` / `TurnStage` thông báo rõ từng bước (kết nối kính, đang chụp, tải ảnh %, tối ưu & gửi ảnh lên AI, Agent đang phân tích + nhịp báo chờ mỗi 12s, đổi key / thử lại mạng, Agent đang phản hồi, nối lại loa kính, nguyên nhân lỗi cụ thể) qua **lane ưu tiên thấp riêng** — không bao giờ gọi `stop()` đè lên đáp án.
+> - **Đường mạng & lưu trữ gọn nhẹ:** mỗi request Gemini chỉ mang tối đa 1 ảnh (~250–350 KB, bỏ phình 4 ảnh/lượt trong lịch sử), xoay key-first cho cả 429 & 503, `NWPathMonitor`, tách file ảnh lịch sử ra `Documents/HistoryPhotos/` + lưu bất đồng bộ ngoài Main Thread.
+> - **Hoàn thiện OpenVision v2.1:** nối toàn bộ module đọc toán tiếng Việt (`VietMathSpeech`), `AnswerFormat`, `ReplyAssembler`, `PromptV2`, `ReadingMachine`/`ReadingEngine`/`ReadingCommand`, gỡ KaTeX/DISPLAY, gộp `MWDATConfiguration` hardening, sửa toàn bộ lỗi concurrency và CI/Makefile.
+>
+> Lịch sử các bản trước:
+> - **v2.0 (21/11/2026):** Bỏ kênh DISPLAY (lời giải LaTeX hiện trên iPhone); mọi câu trả lời đọc qua loa kính.
 > - **v2.1 (21/11/2026):** chủ dự án đã trả lời D1–D6 (mục 6). App chỉ dùng cho bài tập và thi:
 >   trắc nghiệm đọc "Câu 1: A. Câu 2: B."; tự luận đọc từng dòng "Dòng 1: …" có nghỉ, tốc độ riêng.
 >   Luôn đọc hết; màn hình hiện đầy đủ; không bao giờ bảo "xem màn hình điện thoại".
 > - **v2.2 (22/11/2026):** Đợt 1 xong (3 agent song song, 1 review, 1 vòng sửa) và đã tích hợp vào
->   `feature/voice-v2` (PR #4 vào `main`; CI + E2E xanh ở `8402cec`: 218 test, 0 lỗi). Module đọc toán và
->   parser v2.1 đã được biên dịch vào app nhưng **chưa được gọi**; đợt 2 nối chúng vào. Mới trong bản này:
->   trạng thái từng task (§3.1, §5), quy tắc branch theo đợt (§0.2), luật đọc thêm sau review (§4.3),
->   thứ tự an toàn cho đợt 2 (§11), hướng dẫn test (§12), prompt mẫu cho agent (§13).
->   Agent mới bắt đầu từ `AGENTS.md`.
+>   `feature/voice-v2` (PR #4 vào `main`; CI + E2E xanh ở `8402cec`: 218 test, 0 lỗi).
 > Nếu comment trong code mâu thuẫn với file này, tin file này. Nếu file này mô tả hiện trạng khác
 > với code, tin code và ghi chú lại trong PR.
 
@@ -1575,3 +1574,84 @@ Tổng kết bước 6: bảng ca × K1–K9 (✅/❌), tỉ lệ đúng đáp s
 Cuối lượt: `git status --porcelain` trong repo phải rỗng; trả lời bằng bảng tổng và danh sách lỗi.
 ```
 Sau đợt 2, các con số mong đợi ở bước 1, 2, 4, 5 đổi theo PR của đợt đó; cập nhật chúng ở đây khi tích hợp.
+
+---
+
+## 14. OpenVision v3.0 Master Upgrade Plan — Kết nối siêu ổn định, Thông báo tiến trình & Bền bỉ 60+ lượt
+
+> Áp dụng cho nhánh **OpenVision** (`cursor/openvision-v3-upgrade` → `main`), giữ nguyên bản sắc OpenVision (emerald theme, không phải nhánh rebrand Reybain).
+
+### 14.1. Chẩn đoán sự cố thực tế đã xác minh (tại sao Bluetooth chậm và 20 câu sau mất âm thanh ra loa kính)
+1. **`AVSpeechSynthesizer` treo `-66680` / `speechd` và không bao giờ tái tạo:** `synthesizer` là hằng số `private let`; thiếu observer `AVAudioSession.mediaServicesWereResetNotification`. Sau ~20–40 lượt đổi route Bluetooth giữa camera và loa, mọi `speak()` sau đó im lặng hoàn toàn.
+2. **Rớt route âm thanh khỏi loa kính về loa iPhone trong túi:** Sau khi dừng camera trên BT Classic (DAT `#256`/`#358`), kính tạm nhả A2DP/HFP; code không kiểm tra `currentRoute.outputs` thực tế ngay trước khi đọc (hoặc tin biến cache `currentMode`), khiến TTS phát ra loa iPhone trong túi thay vì loa kính.
+3. **Ngủ đông nền iOS (30s) & lỗi `AVAudioSession` `561015905` (`CannotStartPlaying`):** Khi khoá màn hình, phiên không giữ audio keepalive hoặc chủ động `deactivateSessionAsync()` khiến lượt chụp tiếp theo trong nền bị iOS chặn `setActive(true)` với lỗi `561015905` (bị `try?` nuốt). Ngoài ra ở bản v2 trước đó, `GlassesManager` còn từ chối nối lại nút kính khi `applicationState == .background`.
+4. **Drop câu trả lời âm thầm (`main`):** `conversationTimeoutTimer` 30s nổ khi chờ chụp/AI (`N7`), đặt `isSessionActive = false`; `GeminiLiveService.activeTask` chưa từng được gán nên ảnh vẫn upload nhưng đáp án bị vứt tại `guard self.isSessionActive`.
+5. **Đóng băng Main Thread ở mốc ~30 câu:** `ConversationManager` lưu ảnh nhị phân trực tiếp vào `conversations.json` và encode/ghi đồng bộ trên `@MainActor` 2 lần mỗi lượt (tới câu 30 là 100–200 MB JSON).
+6. **Zombie Camera + 12 MP mặc định + 4 ảnh/request + HFP SCO tranh chấp radio:** `stopCameraAfterPhoto()` không `nil` `camera` (treo 8s + đập session mọi tấm ảnh); 12 MP qua BT Classic mất 30–55s và gây quá nhiệt; `conversationHistory` gửi lại 3 ảnh cũ + 1 ảnh mới = 3–6 MB/request; mic HFP SCO mở 24/7 chiếm 33–50% airtime BT Classic (DAT `#260`).
+
+### 14.2. Kiến trúc 5 trụ cột của OpenVision v3.0
+
+#### Trụ cột 1 — Kết nối kính & chụp ảnh siêu ổn định (`GlassesManager` + DAT `1.1.0` + `MWDATConfiguration`)
+- Nâng `meta-wearables-dat-ios` `1.0.1` → `1.1.0` (`project.yml` và `project.pbxproj`).
+- Xoá hoàn toàn lỗi Zombie Camera (`releaseCameraPreservingSession` luôn đặt `camera = nil`, `photoTokens = []`, `photoStarted = false`).
+- Mặc định **Fast Stream Still (`fullResolutionPhotos = false`)**: ~1440×1080 trong ~1.2–2.5s, nhiệt thấp; giữ tuỳ chọn 12 MP (`Camera.photo .full`, timeout 65s / stall 12s) cho người dùng cần chữ siêu nhỏ và tự hạ về chụp nhanh nếu kính báo quá nhiệt (`thermalLevel >= .severe`).
+- Gắn `Device.addDeviceStateListener` theo dõi `thermalLevel`, `batteryLevel`, `hingeState`, `donState`, `linkState`; xử lý đầy đủ `StreamError.thermalHot/.batteryLow/.peakPowerLimit`, `DeviceSessionError.notRegistered`, `RegistrationError.unauthorized`.
+- Hỗ trợ `DeviceSession.pause()/resume()` (DAT 1.1.0, có công tắc trong Cài đặt Gỡ lỗi) và cho phép tự nối lại phiên/nút bấm ngay cả khi khoá màn hình nếu đang có `Active Session` (`backgroundKeepAliveActive`).
+- Tích hợp `MWDATConfiguration` (chẩn đoán Info.plist, redaction URL/token, không lưu/log bí mật).
+
+#### Trụ cột 2 — Đường âm thanh bất tử tới loa kính (`AudioRouteGuardian` + `SessionBackgroundKeepAlive` + Self-Healing `TTSService`)
+- **`AudioRouteGuardian` (`AudioSessionManager`):**
+  - Lắng nghe đủ `routeChangeNotification` (giữ bất biến Lesson 2), `interruptionNotification`, và `mediaServicesWereResetNotification`.
+  - `verifyAndPrepareOutputBeforeSpeaking(requireGlasses:isMicActive:retryDelaysMs:)` kiểm tra **thực tế** `currentRoute.outputs` ngay trước khi phát đáp án (không tin biến cache); tự retry `250ms → 600ms → 1200ms` nếu kính vừa nhả route sau khi chụp; ghi log tường minh mã lỗi kích hoạt session (không nuốt `561015905`).
+  - Hỗ trợ chế độ **Chỉ phát qua kính (`glassesOnlyPlayback`)**: khi bật mà kính mất kết nối âm thanh hoàn toàn, KHÔNG rò tiếng ra loa iPhone mà rung cảnh báo + lưu `pendingUndeliveredPlan` để tự phát bù khi kính nối lại hoặc bấm đúp nút kính.
+  - Chế độ **Button-First A2DP**: khi không mở mic wake-word, giữ audio thuần `.playback`/`.spokenAudio` (A2DP Stereo rõ nét, không chiếm băng thông BT Classic bằng HFP SCO).
+- **`SessionBackgroundKeepAlive`:** phát buffer WAV im lặng (zero-PCM tạo trong RAM, dùng `AVAudioPlayer`, KHÔNG tạo `AVAudioEngine` thứ hai — giữ nguyên Lesson 1) khi phiên đang bật (tự ngắt an toàn sau tối đa 90 phút) để chống ngủ đông 30s và chống lỗi `561015905`.
+- **Self-Healing `TTSService`:**
+  - `private var synthesizer = AVSpeechSynthesizer()` + `rebuildSynthesizer(reason:)`.
+  - Watchdog `didStart` **4.5s**: khi kẹt (`-66680` / `speechd`) hoặc `mediaServicesWereReset` → hủy và tạo mới `AVSpeechSynthesizer()`, kiểm tra lại route qua `AudioRouteGuardian`, và **phát lại đúng mẩu bị kẹt** (tối đa 2 lần).
+  - Trả về `SpeechDeliveryResult` (Delivery ACK) cho lớp điều phối và gỡ lỗi.
+
+#### Trụ cột 3 — Hệ thống Thông báo tiến trình thời gian thực (`PipelineStatus` / `TurnStage`)
+- Module thuần Swift `OpenVision/Services/Speech/PipelineStatus.swift` (test được đầy đủ):
+  - Mô hình `TurnStage`: `idle`, `connectingGlasses`, `reconnectingGlasses(attempt:)`, `capturingPhoto(highRes:)`, `transferringPhoto(percent:)`, `optimizingPhoto`, `uploadingPhoto(percent:kilobytes:)`, `agentThinking(model:keyLabel:elapsedSeconds:)`, `retrying(code:reason:nextTarget:)`, `agentResponding(model:)`, `speakingAnswer(current:total:)`, `recoveringAudioRoute(attempt:)`, `deliveryPendingGlasses`, `completed`, `failed(kind:message:)`.
+  - Chế độ thông báo giọng nói `statusCueMode` (`full` / `essential` / `off` trong `AppSettings`, mặc định `full`):
+    - *"Đang kết nối lại kính."*
+    - *"Đang chụp ảnh từ kính."* / *"Đang chụp ảnh độ nét cao."*
+    - *"Đang tải ảnh từ kính 50 phần trăm."* (khi truyền >3s)
+    - *"Đã chụp ảnh xong, đang gửi lên AI."* / *"Đã tải ảnh lên 50 phần trăm."*
+    - *"Đã gửi ảnh xong, Agent đang phân tích."* + nhịp báo chờ mỗi **12 giây** nếu AI nghĩ lâu (*"Agent vẫn đang phân tích, bạn đợi chút."*)
+    - *"Key 1 đang bận lỗi 429, đổi sang key 2."* / *"Máy chủ bận lỗi 503, chuyển sang key 2."* / *"Mạng chập chờn, đang thử gửi lại."*
+    - *"Agent đang phản hồi."* (dẫn nhập mượt ngay trước khi đọc đáp án)
+    - *"Đang nối lại loa kính."* / thông báo nguyên nhân lỗi cụ thể (mất mạng, hết quota 429, quá tải 503, sai API key, kính quá nhiệt…).
+  - **Lane ưu tiên thấp tuyệt đối trong `TTSService`:** status cue **không bao giờ** gọi `stop()` lên đáp án đang hoặc sắp đọc; ngược lại ngay khi đáp án bắt đầu (`ReadingEngine.start`), mọi status cue đang phát được nhường chỗ tức thì.
+  - **Thẻ tiến trình trực tiếp 5 bước trên màn hình Trực tiếp (`LiveActivityCard`):** hiển thị bước `1/5 → 5/5`, thanh tiến độ %, đồng hồ đếm giây thực, model/key hiện tại, chip cổng âm thanh (A2DP kính / HFP kính / Loa iPhone) và chip pin/nhiệt độ kính.
+
+#### Trụ cột 4 — Mạng Gemini tinh gọn & Pipeline OpenVision v2.1 hoàn chỉnh
+- `PhotoPayload`: hồ sơ nén ảnh tài liệu mặc định `2048px @ q0.78` (~250–350 KB, upload <1.5s), có tuỳ chọn `3072px @ q0.85` siêu nét.
+- **Per-Photo Clean Context:** Khi nhận ảnh mới (fingerprint mới), loại bỏ `inlineData` ảnh cũ trong `conversationHistory` để mỗi request chỉ mang **tối đa 1 ảnh duy nhất** (tiết kiệm 70–85% băng thông và TPM quota). Hỏi nối tiếp trên cùng 1 ảnh vẫn dùng bản lưu history không upload lại.
+- `GeminiLiveService`: gán `activeTask` thật + hủy sạch trên `interrupt()`/`disconnect()`, xoay key-first cho cả `429` & `503`, `NWPathMonitor` phát hiện mất sóng tức thì, `idleTimeout = 45s`, `overallDeadline = 95s`, đọc `finishReason == MAX_TOKENS` (`N12`).
+- Nối hoàn chỉnh Đợt 1 (`PromptV2`, `AnswerFormat`, `ReplyAssembler`, `VietMathSpeech`, `ReadingModel`) + `ReadingMachine`, `ReadingCommand`, `MathPrettyText`, `ReadingEngine`; gỡ `SolutionView.swift` & `Resources/SolutionRenderer` (KaTeX).
+
+#### Trụ cột 5 — Lưu trữ bền 60+ lượt, Concurrency, Voice & Hardening
+- `ConversationManager`: lưu ảnh thu nhỏ (≤1024px) ra file rời `Documents/HistoryPhotos/<uuid>.jpg`, migrate tự động dữ liệu cũ, nén ảnh & ghi `conversations.json` (compact, bỏ pretty-print) bất đồng bộ trên serial queue với debounce 1s + backup `.bak` khi file hỏng (`N11`).
+- `AppLog` hợp nhất + màn hình Gỡ lỗi (Log có lọc & xuất `.txt` + SDK logs, Lượt hỏi `MetricsCollector`, Câu trả lời thô vs lời đọc, lớp phủ Debug).
+- Sửa data race trong `SpeechActivityDetector` (lock + tái sử dụng buffer, threshold 0.6, reset LSTM), `SessionRecorder` (lock `isRecording`/`isSharingVoiceCommandTap` + xóa temp `.mp4`), `SystemMetrics` (MainActor battery + `mach_port_deallocate`).
+- `VoiceCommandService`: bật `requiresOnDeviceRecognition`, `taskHint` động, sạch `wakeWordVariations`, sửa N6/N7/N8/N9, chế độ Button-First mặc định tắt mic HFP liên tục khi chỉ dùng nút kính.
+- `AppSettings`: mọi tuỳ chọn kiểu enum lưu dạng `String` + getter fallback an toàn (`N18`); `RecentPhotoScanner` chỉ đọc album Meta/Ray-Ban (`B6`); gỡ `ParticleEffect` (`N16`); sửa `build-ipa.yml` và `Makefile`.
+
+### 14.3. Lộ trình 6 Wave triển khai trên nhánh `cursor/openvision-v3-upgrade`
+1. **Wave 0:** Tài liệu Master Plan v3.0 (`PLAN.md`).
+2. **Wave 1:** Hạ tầng (`AppLog`, `AppSettings` v3 string-backed, `UsageMode`, `ConversationManager` external photos + async off-main, `MWDATConfiguration`).
+3. **Wave 2:** Pure Speech & Status (`PipelineStatus`, `ReadingMachine`, `ReadingCommand`, `MathPrettyText`, `GlassesConnectionCoordinator`, `GlassesButtonRouter`, nâng cấp `AnswerFormat`/`PromptV2`/math fixes).
+4. **Wave 3:** Kết nối & Âm thanh bất tử (DAT `1.1.0`, `GlassesManager` v3, `SessionBackgroundKeepAlive`, `AudioSessionManager` + `AudioRouteGuardian`, Self-Healing `TTSService` + Status Cue lane, `ReadingEngine`).
+5. **Wave 4:** Mạng Gemini tinh gọn (`GeminiLiveService` v3 + `NWPathMonitor` + Per-Photo Clean Context), `VoiceCommandService` v3, sửa concurrency `SpeechActivityDetector`/`SessionRecorder`/`SystemMetrics`, `VoiceAgentViewModel` v3.
+6. **Wave 5–6:** Giao diện OpenVision v3 tiếng Việt (`Trực tiếp` + `LiveActivityCard` + `PlaybackBar`, `Lịch sử`, `Cài đặt`, `Gỡ lỗi`, `Onboarding`), gỡ KaTeX/`SolutionView`, sửa `build-ipa.yml`/`Makefile`/`verify_blueprint.py`, bộ test toàn diện (TTS recovery, Audio route, 60-turn storage stress, Gemini clean context, PipelineStatus, MWDAT) và kiểm chứng xanh CI + E2E GitHub Actions.
+
+### 14.4. Kiểm thử phần cứng bổ sung cho v3.0 (H23–H26)
+| # | Bước | Đạt khi |
+|---|---|---|
+| H23 | 50 câu liên tiếp, iPhone khoá màn hình trong túi, chế độ Button-First + Chụp nhanh | Tốc độ trung bình < 6 s/câu; 50/50 câu có Delivery ACK trên loa kính; nghe rõ từng mốc thông báo ("Đang chụp", "Đang gửi ảnh", "Agent đang phân tích", "Agent đang phản hồi") |
+| H24 | Kiểm tra route sau 20 lần chụp liên tiếp | Loa vẫn ở Bluetooth kính (A2DP/HFP), không trôi về loa iPhone |
+| H25 | Gập kính 30 s rồi đeo lại khi iPhone đang khoá màn hình trong Active Session | Tự nối lại phiên + nút chụp, bấm chụp vẫn nghe đáp án không cần mở khoá iPhone |
+| H26 | Bật chế độ máy bay / tắt 4G giữa chừng | Kính báo ngay "Mất kết nối mạng" trong ≤ 3 s, không treo 90 s |
+
