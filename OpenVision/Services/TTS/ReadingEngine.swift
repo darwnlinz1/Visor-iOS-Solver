@@ -1,6 +1,7 @@
 // OpenVision - ReadingEngine.swift
 // @MainActor ObservableObject connecting pure `ReadingMachine` + `VietMathSpeech` to `TTSService`
-// (PLAN.md §4.4, T5.2, T5.5, v3.0 safe lead-in + pending-glasses-delivery support).
+// (v4.0 §3C True Bookmark Pause/Resume with 600ms A2DP Resume Watchdog, Essay AST Zoom commands,
+// Dual-Lane deferred alert injection at segment boundaries, and localized repeat lead-in).
 
 import Foundation
 import Combine
@@ -22,6 +23,8 @@ final class ReadingEngine: ObservableObject {
     @Published private(set) var state: ReadingState = .idle
     @Published private(set) var plan: ReadingPlan?
     @Published private(set) var currentSegmentIndex: Int = 0
+    @Published private(set) var currentPieceIndex: Int = 0
+    @Published private(set) var bookmark: ReadingBookmark?
     @Published private(set) var currentPieceText: String = ""
     @Published private(set) var currentWordRange: NSRange?
     @Published private(set) var liveRateMultiplier: Float = 1.0
@@ -34,12 +37,26 @@ final class ReadingEngine: ObservableObject {
     var onWaitingForNext: (() -> Void)?
     var onReadingFinished: (() -> Void)?
     var onWillStartSpeaking: (() -> Void)?
+    var onHealthCheckRequested: (() -> Void)?
+    var onCaptureNextPageRequested: (() -> Void)?
+
+    /// Optional injectable route-recovery hook invoked by the 600ms True Bookmark Resume watchdog.
+    /// Defaults to `AudioSessionManager.shared.verifyLivePlaybackRoute(...)` when nil.
+    var onNeedAudioRouteRecoveryForResume: (() async -> Void)?
+
+    /// Watchdog window (default 600ms) waiting for `AVSpeechSynthesizer.continueSpeaking()` to actually resume
+    /// after a pause before re-activating A2DP and re-speaking the bookmarked piece cleanly (§3C).
+    var resumeWatchdogSeconds: TimeInterval = 0.60
 
     // MARK: - Dependencies
 
     private let synthesizer: SpeechSynthesizing
     private var machine = ReadingMachine()
     private var autoContinueTask: Task<Void, Never>?
+    private var resumeWatchdogTask: Task<Void, Never>?
+    private var resumeEpoch: UInt64 = 0
+    private var awaitingResumeConfirmation = false
+    private var currentCharOffset: Int = 0
     private var pendingLeadIn: (text: String, languageCode: String)?
 
     init(synthesizer: SpeechSynthesizing = TTSService.shared) {
@@ -49,15 +66,23 @@ final class ReadingEngine: ObservableObject {
 
     private func wireSynthesizer() {
         synthesizer.onUtteranceFinished = { [weak self] in
+            self?.confirmResumeSucceeded()
             self?.handleUtteranceFinished()
         }
         synthesizer.onWordRange = { [weak self] range, text in
             guard let self, self.state == .reading else { return }
+            self.confirmResumeSucceeded()
             self.currentPieceText = text
             self.currentWordRange = range
+            self.currentCharOffset = range.location
+            self.machine.updateBookmarkCharOffset(range.location)
+            self.bookmark = self.machine.bookmark
         }
         synthesizer.onPauseChanged = { [weak self] paused in
             guard let self else { return }
+            if !paused {
+                self.confirmResumeSucceeded()
+            }
             self.machine.syncExternalPause(paused)
             self.state = self.machine.state
         }
@@ -67,6 +92,11 @@ final class ReadingEngine: ObservableObject {
 
     var isActive: Bool { state.isActive }
     var currentSegment: ReadingSegment? { machine.currentSegment }
+
+    /// Active interaction mode consumed by `ModeAwareGlassesRouter` (§3C).
+    var interactionContext: ReadingInteractionContext {
+        ReadingInteractionContext.from(readingState: state, answerType: plan?.answerType)
+    }
 
     var progressLabel: String? {
         guard let plan, !plan.segments.isEmpty else { return nil }
@@ -83,6 +113,11 @@ final class ReadingEngine: ObservableObject {
             .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: ".", with: ",")
         return "\(formatted)×"
+    }
+
+    /// Returns a repeat lead-in announcement strictly matching `plan.languageCode`.
+    nonisolated static func localizedRepeatLeadIn(for languageCode: String) -> String {
+        languageCode.lowercased().hasPrefix("vi") ? "Đọc lại đáp án." : "Repeating the answer."
     }
 
     // MARK: - Configuration from Settings
@@ -116,9 +151,11 @@ final class ReadingEngine: ObservableObject {
     // MARK: - Plan lifecycle
 
     func start(plan: ReadingPlan, startingAt index: Int = 0, leadIn: String? = nil) {
+        cancelResumeWatchdog()
         spokenLog.removeAll()
         currentPieceText = ""
         currentWordRange = nil
+        currentCharOffset = 0
         pendingLeadIn = leadIn.map { ($0, plan.languageCode) }
         let cfg = Self.config(from: SettingsManager.shared.settings)
         AppLog.info(.reading, "Start plan type=\(plan.answerType.rawValue) lang=\(plan.languageCode) segments=\(plan.segments.count) complete=\(plan.isComplete) startAt=\(index)")
@@ -153,18 +190,30 @@ final class ReadingEngine: ObservableObject {
         }
     }
 
-    // MARK: - Controls
+    // MARK: - Controls & True Bookmark Pause/Resume (§3C)
 
     func pause() {
-        AppLog.info(.reading, "Pause")
-        syncAndRun(machine.pause())
+        cancelResumeWatchdog()
+        AppLog.info(.reading, "Pause at bookmark (segment=\(currentSegmentIndex), piece=\(currentPieceIndex), charOffset=\(currentCharOffset))")
+        syncAndRun(machine.pauseAtBookmark(charOffset: currentCharOffset))
     }
 
     func resume() {
-        AppLog.info(.reading, "Resume")
+        let wasPaused = (state == .paused)
+        AppLog.info(.reading, "Resume (fromPaused=\(wasPaused), bookmark=\(String(describing: machine.bookmark)))")
         machine.updateConfig(Self.config(from: SettingsManager.shared.settings))
         onWillStartSpeaking?()
-        syncAndRun(machine.resume())
+
+        if wasPaused {
+            resumeEpoch &+= 1
+            let epoch = resumeEpoch
+            awaitingResumeConfirmation = true
+            let effects = machine.resumeFromBookmark(forceRestartPiece: false)
+            syncAndRun(effects, resumeAttemptEpoch: epoch)
+        } else {
+            cancelResumeWatchdog()
+            syncAndRun(machine.resume())
+        }
     }
 
     func togglePauseResume() {
@@ -172,30 +221,50 @@ final class ReadingEngine: ObservableObject {
         case .reading: pause()
         case .paused, .waitingForNext, .finished: resume()
         case .idle:
-            if plan != nil { restartFromBeginning() }
+            if plan != nil { repeatLastAnswerFromBeginning() }
         }
     }
 
     func next() {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Next segment")
         onWillStartSpeaking?()
         syncAndRun(machine.next())
     }
 
     func previous() {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Previous segment")
         onWillStartSpeaking?()
         syncAndRun(machine.previous())
     }
 
     func repeatCurrent() {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Repeat current segment")
         machine.updateConfig(Self.config(from: SettingsManager.shared.settings))
         onWillStartSpeaking?()
         syncAndRun(machine.repeatCurrent())
     }
 
+    /// Replays the current segment at 0.70x with explicit bracket math speech (consecutive double-tap §3C).
+    func repeatSlowExplicit(rateMultiplier: Float = 0.70) {
+        cancelResumeWatchdog()
+        AppLog.info(.reading, "Repeat current segment slow + explicit brackets (\(rateMultiplier)x)")
+        machine.updateConfig(Self.config(from: SettingsManager.shared.settings))
+        onWillStartSpeaking?()
+        syncAndRun(machine.repeatSlowExplicit(rateMultiplier: rateMultiplier))
+    }
+
+    /// Repeats the active plan from the beginning with a lead-in strictly matching `plan.languageCode`.
+    func repeatLastAnswerFromBeginning() {
+        guard let plan else { return }
+        let leadIn = Self.localizedRepeatLeadIn(for: plan.languageCode)
+        restartFromBeginning(leadIn: leadIn)
+    }
+
     func restartFromBeginning(leadIn: String? = nil) {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Restart from beginning")
         if let leadIn, let lang = plan?.languageCode {
             pendingLeadIn = (leadIn, lang)
@@ -208,24 +277,28 @@ final class ReadingEngine: ObservableObject {
     }
 
     func jump(to index: Int) {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Jump to segment index \(index)")
         onWillStartSpeaking?()
         syncAndRun(machine.jump(to: index))
     }
 
     func jump(toNumber number: Int, scope: ReadingCommand.JumpScope = .any) {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Jump to item #\(number) (\(scope))")
         onWillStartSpeaking?()
         syncAndRun(machine.jump(toNumber: number, scope: scope))
     }
 
     func stop() {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Stop reading (plan preserved)")
         pendingLeadIn = nil
         syncAndRun(machine.stop())
     }
 
     func setRateMultiplier(_ multiplier: Float) {
+        cancelResumeWatchdog()
         AppLog.info(.reading, "Set rate multiplier \(multiplier)x")
         syncAndRun(machine.setRateMultiplier(multiplier))
     }
@@ -240,15 +313,63 @@ final class ReadingEngine: ObservableObject {
     }
 
     func stepRate(faster: Bool) {
+        cancelResumeWatchdog()
         syncAndRun(machine.stepRate(faster: faster))
     }
 
     func toggleDictationMode() {
         SettingsManager.shared.settings.dictationMode.toggle()
         refreshConfigFromSettings()
-        if !SettingsManager.shared.settings.dictationMode && state == .waitingForNext {
-            resume()
-        }
+    }
+
+    // MARK: - Essay Math Structural & AST Zoom Controls (v4.0)
+
+    func readSummary() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.readSummary())
+    }
+
+    func readVariationTable() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.readVariationTable())
+    }
+
+    func readLHS() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.readLHS())
+    }
+
+    func readRHS() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.readRHS())
+    }
+
+    func readNumerator() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.readNumerator())
+    }
+
+    func readDenominator() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.readDenominator())
+    }
+
+    func spellCurrentExpression(rhsOnly: Bool = false) {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.spellCurrentExpression(rhsOnly: rhsOnly))
+    }
+
+    func jumpToFinal() {
+        cancelResumeWatchdog()
+        onWillStartSpeaking?()
+        syncAndRun(machine.jumpToFinal())
     }
 
     func apply(_ command: ReadingCommand) {
@@ -263,7 +384,65 @@ final class ReadingEngine: ObservableObject {
         case .slower: stepRate(faster: false)
         case .faster: stepRate(faster: true)
         case .stop: stop()
+        case .summary: readSummary()
+        case .readVariationTable: readVariationTable()
+        case .readLHS: readLHS()
+        case .readRHS: readRHS()
+        case .readNumerator: readNumerator()
+        case .readDenominator: readDenominator()
+        case .spellCurrentExpression(let rhsOnly): spellCurrentExpression(rhsOnly: rhsOnly)
+        case .readExplicitBrackets: repeatSlowExplicit()
+        case .jumpToFinal: jumpToFinal()
+        case .healthCheck: onHealthCheckRequested?()
+        case .captureNextPage: onCaptureNextPageRequested?()
         }
+    }
+
+    // MARK: - True Bookmark 600ms Resume Watchdog (§3C)
+
+    private func armResumeWatchdog(expectedEpoch: UInt64) {
+        resumeWatchdogTask?.cancel()
+        let waitNanos = UInt64(max(0.05, resumeWatchdogSeconds) * 1_000_000_000)
+        resumeWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: waitNanos)
+            guard !Task.isCancelled, let self else { return }
+            guard self.awaitingResumeConfirmation, self.resumeEpoch == expectedEpoch, self.state == .reading else { return }
+            await self.recoverStalledResumeFromBookmark(expectedEpoch: expectedEpoch)
+        }
+    }
+
+    private func confirmResumeSucceeded() {
+        guard awaitingResumeConfirmation else { return }
+        awaitingResumeConfirmation = false
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = nil
+    }
+
+    private func cancelResumeWatchdog() {
+        resumeEpoch &+= 1
+        awaitingResumeConfirmation = false
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = nil
+    }
+
+    private func recoverStalledResumeFromBookmark(expectedEpoch: UInt64) async {
+        guard awaitingResumeConfirmation, resumeEpoch == expectedEpoch, state == .reading else { return }
+        awaitingResumeConfirmation = false
+        resumeWatchdogTask = nil
+
+        AppLog.warning(.reading, "True Bookmark Resume watchdog fired — re-activating live A2DP route & continuing from bookmarked piece (\(String(describing: machine.bookmark)))")
+        if let customRecover = onNeedAudioRouteRecoveryForResume {
+            await customRecover()
+        } else {
+            _ = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                preferGlasses: SettingsManager.shared.settings.preferGlassesMic,
+                isMicActive: VoiceCommandService.shared.isListening
+            )
+        }
+
+        guard resumeEpoch == expectedEpoch, state == .reading else { return }
+        let recoveryEffects = machine.resumeFromBookmark(forceRestartPiece: true)
+        syncAndRun(recoveryEffects)
     }
 
     // MARK: - Effect execution
@@ -271,14 +450,17 @@ final class ReadingEngine: ObservableObject {
     private func handleUtteranceFinished() {
         guard state == .reading else { return }
         currentWordRange = nil
+        currentCharOffset = 0
         syncAndRun(machine.utteranceFinished())
     }
 
-    private func syncAndRun(_ effects: [ReadingEffect]) {
+    private func syncAndRun(_ effects: [ReadingEffect], resumeAttemptEpoch: UInt64? = nil) {
         let previousState = state
         state = machine.state
         plan = machine.plan
         currentSegmentIndex = machine.currentSegmentIndex
+        currentPieceIndex = machine.currentPieceIndex
+        bookmark = machine.bookmark
         liveRateMultiplier = machine.liveRateMultiplier
         lastWarnings = machine.lastWarnings
 
@@ -296,6 +478,7 @@ final class ReadingEngine: ObservableObject {
                 }
                 currentPieceText = utterance.text
                 currentWordRange = nil
+                currentCharOffset = 0
                 spokenLog.append(SpokenPieceLog(
                     segmentID: utterance.segmentID,
                     text: utterance.text,
@@ -313,7 +496,25 @@ final class ReadingEngine: ObservableObject {
                 synthesizer.pause()
 
             case .resumeSpeech:
-                synthesizer.continueSpeaking()
+                if let tts = synthesizer as? TTSService {
+                    let resumed = tts.continueSpeakingReturningSuccess()
+                    if let epoch = resumeAttemptEpoch {
+                        if !resumed {
+                            // Synthesizer already dropped the paused utterance (long Bluetooth A2DP pause):
+                            // recover immediately from the saved bookmark without even waiting 600ms!
+                            Task { @MainActor [weak self] in
+                                await self?.recoverStalledResumeFromBookmark(expectedEpoch: epoch)
+                            }
+                        } else {
+                            armResumeWatchdog(expectedEpoch: epoch)
+                        }
+                    }
+                } else {
+                    synthesizer.continueSpeaking()
+                    if let epoch = resumeAttemptEpoch {
+                        armResumeWatchdog(expectedEpoch: epoch)
+                    }
+                }
 
             case .startAutoContinueTimer(let seconds):
                 autoContinueTask?.cancel()
@@ -328,9 +529,17 @@ final class ReadingEngine: ObservableObject {
                 autoContinueTask = nil
 
             case .segmentChanged(let index):
+                // Dual-Lane §3E: inject any high-priority deferred network alert cleanly at segment pause
+                // without ever calling stop() on an active sentence.
+                if pendingLeadIn == nil,
+                   let deferredAlert = (synthesizer as? TTSService)?.consumeNextDeferredStatusCue(),
+                   let lang = plan?.languageCode {
+                    pendingLeadIn = (deferredAlert, lang)
+                }
                 onSegmentStarted?(index)
 
             case .didFinish:
+                cancelResumeWatchdog()
                 currentWordRange = nil
                 onReadingFinished?()
             }

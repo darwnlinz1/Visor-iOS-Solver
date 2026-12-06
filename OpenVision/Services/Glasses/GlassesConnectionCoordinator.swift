@@ -1,6 +1,6 @@
 // OpenVision - GlassesConnectionCoordinator.swift
-// Pure state machine, hardware health snapshot, and exponential backoff policy
-// for Ray-Ban Meta DAT 1.1.0 session & button-link stability.
+// Pure state machine, hardware health snapshot, 5-minute 12MP cooldown policy, and exponential
+// backoff policy for Ray-Ban Meta DAT 1.1.0 session & button-link stability.
 
 import Foundation
 
@@ -85,6 +85,80 @@ struct GlassesDeviceHealth: Equatable, Sendable {
             parts.append(thermal.displayLabel)
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Point-in-time diagnostic snapshot returned by `GlassesManager.healthSnapshot()` for
+/// `ConnectionHealthCheckService` (Hold-when-idle / Settings).
+struct GlassesHealthSnapshot: Equatable, Sendable {
+    let connectionState: GlassesConnectionPhase
+    let isRegistered: Bool
+    let isConnected: Bool
+    let isButtonLinkActive: Bool
+    let batteryPercent: Int?
+    let isCharging: Bool
+    let thermalState: GlassesDeviceHealth.ThermalSeverity
+    let hingeClosed: Bool?
+    let didAutoResume: Bool
+    let deviceID: String?
+}
+
+/// Time-boxed 5-minute cooldown replacing the old permanent `fullPhotoFailures >= 2` process lock (`G-05`).
+struct FullPhotoCooldownPolicy: Equatable, Sendable {
+    static let defaultMaxFailures: Int = 2
+    static let defaultCooldownSeconds: TimeInterval = 5 * 60
+
+    let maxFailuresBeforeCooldown: Int
+    let cooldownDuration: TimeInterval
+
+    private(set) var failureCount: Int = 0
+    private(set) var cooldownUntil: Date? = nil
+
+    init(
+        maxFailuresBeforeCooldown: Int = FullPhotoCooldownPolicy.defaultMaxFailures,
+        cooldownDuration: TimeInterval = FullPhotoCooldownPolicy.defaultCooldownSeconds
+    ) {
+        self.maxFailuresBeforeCooldown = max(1, maxFailuresBeforeCooldown)
+        self.cooldownDuration = max(1.0, cooldownDuration)
+    }
+
+    /// Returns true if 12 MP standalone capture is allowed at `now`, clearing any expired cooldown.
+    mutating func isAllowed(now: Date = Date()) -> Bool {
+        if let until = cooldownUntil {
+            if now < until {
+                return false
+            }
+            // Cooldown expired — allow retrying 12 MP again cleanly.
+            cooldownUntil = nil
+            failureCount = 0
+        }
+        return failureCount < maxFailuresBeforeCooldown
+    }
+
+    func remainingCooldownSeconds(now: Date = Date()) -> TimeInterval {
+        guard let until = cooldownUntil, now < until else { return 0 }
+        return until.timeIntervalSince(now)
+    }
+
+    /// Records a standalone 12 MP failure. Returns true when entering cooldown.
+    @discardableResult
+    mutating func recordFailure(now: Date = Date()) -> Bool {
+        failureCount += 1
+        if failureCount >= maxFailuresBeforeCooldown {
+            cooldownUntil = now.addingTimeInterval(cooldownDuration)
+            return true
+        }
+        return false
+    }
+
+    mutating func recordSuccess() {
+        failureCount = 0
+        cooldownUntil = nil
+    }
+
+    mutating func reset() {
+        failureCount = 0
+        cooldownUntil = nil
     }
 }
 

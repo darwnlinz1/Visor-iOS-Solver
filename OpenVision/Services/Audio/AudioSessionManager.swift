@@ -1,12 +1,24 @@
 // OpenVision - AudioSessionManager.swift
-// Manages AVAudioSession configuration, AudioRouteGuardian verification before speaking,
-// interruption & mediaServicesWereReset recovery, and off-main XPC configuration.
+// 3-State Audio Routing (idleKeepAliveA2DP 0% ducking -> speakingA2DP -> handsFreeDuplexHFP),
+// live AVAudioSession route + volume verification (Zero-Silent-Answer Root Cause #1),
+// immediate interruption `.began` pause (A-04), and `mediaServicesWereReset` recovery.
 // Preserves all Lesson 2 invariants (`configureForGlasses` options + no `setPreferredInput` in route change).
 
 import AVFoundation
 import Foundation
 
 private let audioSessionQueue = DispatchQueue(label: "com.openvision.audio-session", qos: .userInitiated)
+
+/// 3-State audio routing state machine (v4.0 A-01):
+/// - `idleKeepAliveA2DP`: `.playback` / `.default` / `[.mixWithOthers]` — 0% ducking (Spotify/Apple Music at 100%).
+/// - `speakingA2DP`: `.playback` / `.spokenAudio` / `[.mixWithOthers, .duckOthers]` — reverts 400ms after speech ends.
+/// - `handsFreeDuplexHFP`: `.playAndRecord` / `.default` / Lesson 2 Bluetooth HFP + A2DP options.
+enum AudioRoutingState: String, Equatable, Sendable {
+    case inactive
+    case idleKeepAliveA2DP
+    case speakingA2DP
+    case handsFreeDuplexHFP
+}
 
 /// Classified active audio output port for delivery verification and Live UI diagnostics.
 enum AudioDeliveryTarget: Equatable, Sendable {
@@ -41,6 +53,18 @@ enum AudioDeliveryTarget: Equatable, Sendable {
         case .none: return "Không có loa"
         }
     }
+
+    var spokenVietnameseLabel: String {
+        switch self {
+        case .glassesBluetooth(_, let isA2DP): return isA2DP ? "loa kính A2DP" : "loa kính HFP"
+        case .otherBluetooth(_, let isA2DP): return isA2DP ? "tai nghe Bluetooth A2DP" : "tai nghe Bluetooth HFP"
+        case .phoneSpeaker: return "loa iPhone"
+        case .phoneEarpiece: return "loa trong iPhone"
+        case .wiredHeadphones: return "tai nghe có dây"
+        case .unknown: return "thiết bị âm thanh ngoài"
+        case .none: return "chưa có đường ra âm thanh"
+        }
+    }
 }
 
 /// Snapshot of a route verification attempt immediately before speaking.
@@ -53,6 +77,21 @@ struct AudioRouteVerification: Equatable, Sendable {
     /// True when audio failed specifically because iOS blocked activating audio from background (561015905 / '!pla').
     var wasBlockedInBackground: Bool {
         activationErrorCode == AVAudioSession.ErrorCode.cannotStartPlaying.rawValue
+    }
+}
+
+/// Live physical route + output volume verification result (Zero-Silent-Answer Root Cause #1).
+struct LivePlaybackRouteStatus: Equatable, Sendable {
+    let target: AudioDeliveryTarget
+    let outputVolume: Float
+    let isLowVolume: Bool
+    let isSessionActive: Bool
+    let activationErrorCode: Int?
+    let isBluetoothOutput: Bool
+    let routeDescription: String
+
+    var outputVolumePercent: Int {
+        Int((min(max(outputVolume, 0), 1) * 100).rounded())
     }
 }
 
@@ -115,6 +154,7 @@ final class AudioSessionManager {
     private nonisolated var audioSession: AVAudioSession { AVAudioSession.sharedInstance() }
 
     private(set) var currentMode: AudioMode = .inactive
+    private(set) var routingState: AudioRoutingState = .inactive
     private(set) var lastActivationErrorCode: Int? = nil
 
     enum AudioMode {
@@ -131,10 +171,14 @@ final class AudioSessionManager {
     /// Invoked when `mediaserverd` resets — TTSService and VoiceCommandService MUST rebuild audio objects.
     var onMediaServicesReset: (() -> Void)?
 
+    /// Invoked immediately when an OS audio interruption (incoming call, Siri, alarm) BEGINS (`A-04`).
+    var onInterruptionBegan: (() -> Void)?
+
     /// Invoked when an OS audio interruption (call, alarm, Siri) ends.
     var onInterruptionEnded: ((_ shouldResume: Bool) -> Void)?
 
     private var routeChangeWorkItem: DispatchWorkItem?
+    private var idleRevertTask: Task<Void, Never>?
     private var lastInputPortUID: String?
 
     // MARK: - Initialization
@@ -155,7 +199,10 @@ final class AudioSessionManager {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 AppLog.error(.audio, "AVAudioSession mediaServicesWereReset — invalidating mode and triggering full audio rebuild")
+                self.idleRevertTask?.cancel()
+                self.idleRevertTask = nil
                 self.currentMode = .inactive
+                self.routingState = .inactive
                 self.lastActivationErrorCode = nil
                 SessionBackgroundKeepAlive.shared.recoverAfterAudioReset()
                 self.onMediaServicesReset?()
@@ -182,7 +229,18 @@ final class AudioSessionManager {
         }
         switch type {
         case .began:
-            AppLog.warning(.audio, "Audio session interrupted (call / Siri / alarm)")
+            // A-04: Pause TTS and voice listening IMMEDIATELY on incoming call / Siri / alarm.
+            AppLog.warning(.audio, "Audio session interrupted (.began) — pausing TTS and voice capture immediately")
+            idleRevertTask?.cancel()
+            idleRevertTask = nil
+            currentMode = .inactive
+            routingState = .inactive
+            if TTSService.shared.isSpeaking && !TTSService.shared.isPaused {
+                TTSService.shared.pause()
+            }
+            VoiceCommandService.shared.pauseForAudioInterruption()
+            onInterruptionBegan?()
+
         case .ended:
             let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
@@ -192,6 +250,7 @@ final class AudioSessionManager {
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.currentMode = .inactive
+                self.routingState = .inactive
                 SessionBackgroundKeepAlive.shared.recoverAfterAudioReset()
                 self.onInterruptionEnded?(shouldResume)
                 self.onRouteChange?()
@@ -235,12 +294,80 @@ final class AudioSessionManager {
             routeChangeWorkItem = workItem
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: workItem)
         case .override, .noSuitableRouteForCategory, .wakeFromSleep:
-            // Mark cached mode stale so the next verifyAndPrepareOutputBeforeSpeaking re-verifies real hardware.
+            // Mark cached mode stale so the next live route verification re-activates hardware.
             if currentMode == .playbackOnly {
                 currentMode = .inactive
+                routingState = .inactive
             }
         default:
             break
+        }
+    }
+
+    // MARK: - 3-State A2DP Lifecycle (A-01: 0% Ducking While Idle)
+
+    /// Configures zero-ducking `.playback` / `.default` / `[.mixWithOthers]` before background keepalive starts,
+    /// leaving active speech or HFP voice sessions untouched.
+    @discardableResult
+    func configureIdleKeepAliveA2DPIfNeeded() -> Bool {
+        if routingState == .speakingA2DP || routingState == .handsFreeDuplexHFP {
+            return true
+        }
+        do {
+            try configureForIdleKeepAliveA2DP()
+            currentMode = .playbackOnly
+            routingState = .idleKeepAliveA2DP
+            lastActivationErrorCode = nil
+            return true
+        } catch {
+            let ns = error as NSError
+            lastActivationErrorCode = ns.code
+            AppLog.error(.audio, "configureForIdleKeepAliveA2DP failed (code=\(ns.code)): \(ns.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Cancels any pending transition back to idle A2DP when new speech begins.
+    func cancelPendingIdleRevert() {
+        idleRevertTask?.cancel()
+        idleRevertTask = nil
+    }
+
+    /// Reverts from `speakingA2DP` (ducking) to `idleKeepAliveA2DP` (0% ducking) or `.inactive`
+    /// 400ms after speech ends so Spotify / Apple Music smoothly return to 100% volume.
+    func scheduleRevertToIdleA2DP(after delay: TimeInterval = 0.4) {
+        idleRevertTask?.cancel()
+        let nanos = UInt64(max(0.05, delay) * 1_000_000_000)
+        idleRevertTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.idleRevertTask = nil
+
+            guard !TTSService.shared.isSpeaking, !VoiceCommandService.shared.isListening else { return }
+            guard self.routingState != .handsFreeDuplexHFP else { return }
+
+            if SessionBackgroundKeepAlive.shared.isRunning {
+                guard self.routingState != .idleKeepAliveA2DP else { return }
+                let errCode: Int? = await withCheckedContinuation { continuation in
+                    audioSessionQueue.async { [self] in
+                        do {
+                            try self.configureForIdleKeepAliveA2DP()
+                            continuation.resume(returning: nil)
+                        } catch {
+                            let ns = error as NSError
+                            AppLog.warning(.audio, "Revert to idleKeepAliveA2DP failed (code=\(ns.code)): \(ns.localizedDescription)")
+                            continuation.resume(returning: ns.code)
+                        }
+                    }
+                }
+                if errCode == nil {
+                    self.currentMode = .playbackOnly
+                    self.routingState = .idleKeepAliveA2DP
+                    AppLog.info(.audio, "Reverted audio to idleKeepAliveA2DP (0% ducking — background music at 100%)")
+                }
+            } else {
+                await self.deactivateSessionAsync()
+            }
         }
     }
 
@@ -256,12 +383,20 @@ final class AudioSessionManager {
         case .measurement: try configureMeasurement()
         }
         currentMode = mode
+        switch mode {
+        case .inactive: routingState = .inactive
+        case .playbackOnly: routingState = .speakingA2DP
+        case .voiceChat, .videoChat, .measurement: routingState = .handsFreeDuplexHFP
+        }
         AppLog.info(.audio, "Configured for \(mode)")
     }
 
     func deactivate() throws {
+        idleRevertTask?.cancel()
+        idleRevertTask = nil
         try audioSession.setActive(false, options: .notifyOthersOnDeactivation)
         currentMode = .inactive
+        routingState = .inactive
     }
 
     private func configureVoiceChat() throws {
@@ -291,12 +426,40 @@ final class AudioSessionManager {
         try audioSession.setActive(true)
     }
 
+    // MARK: - Live Route & Volume Verification (Zero-Silent-Answer Root Cause #1)
+
+    /// Always actively verifies and activates `AVAudioSession` on real hardware (never trusting stale cached state),
+    /// returning the live `currentRoute` classification AND live `outputVolume`.
+    func verifyLivePlaybackRoute(
+        preferGlasses: Bool = true,
+        isMicActive: Bool = false
+    ) async -> LivePlaybackRouteStatus {
+        cancelPendingIdleRevert()
+        let errCode = await activateOutputSessionOffMain(
+            preferGlasses: preferGlasses,
+            isMicActive: isMicActive,
+            forceReconfigure: true
+        )
+        lastActivationErrorCode = errCode
+
+        let target = currentDeliveryTarget
+        let volume = audioSession.outputVolume
+        return LivePlaybackRouteStatus(
+            target: target,
+            outputVolume: volume,
+            isLowVolume: volume < 0.05,
+            isSessionActive: errCode == nil,
+            activationErrorCode: errCode,
+            isBluetoothOutput: target.isBluetooth,
+            routeDescription: currentRouteDescription
+        )
+    }
+
     // MARK: - AudioRouteGuardian (Real Output Verification Before Speaking — PLAN.md §14.2 Pillar 2)
 
     /// Verifies the REAL `AVAudioSession.currentRoute.outputs` right before speech starts (never trusting
-    /// cached Swift state alone). When `expectBluetoothGlasses` is true (glasses connected over DAT) and
-    /// output drifted to iPhone speaker/earpiece after a camera capture (DAT #256/#358), retries restoring
-    /// the Bluetooth audio route across `retryDelaysMs` before returning the final verified state.
+    /// cached Swift state alone). Always actively calls `setActive(true)` so iOS cannot silently block
+    /// TTS after long network waits or phone-speaker playback.
     func verifyAndPrepareOutputBeforeSpeaking(
         preferGlasses: Bool,
         isMicActive: Bool,
@@ -304,6 +467,7 @@ final class AudioSessionManager {
         retryDelaysMs: [UInt64] = [250, 600, 1200],
         onRetryAttempt: ((Int) -> Void)? = nil
     ) async -> AudioRouteVerification {
+        cancelPendingIdleRevert()
         var lastErrorCode: Int? = nil
         let totalAttempts = 1 + (expectBluetoothGlasses ? retryDelaysMs.count : 0)
 
@@ -362,15 +526,16 @@ final class AudioSessionManager {
         forceReconfigure: Bool
     ) async -> Int? {
         if !isMicActive {
-            // Pure A2DP stereo playback mode (no HFP SCO contention!).
-            let alreadyGood = !forceReconfigure
-                && currentMode == .playbackOnly
-                && currentDeliveryTarget.isBluetooth
-            if alreadyGood { return nil }
+            // Speaking A2DP stereo playback mode (actively re-asserting setActive(true) — NEVER trusting stale cache!).
+            let alreadySpeakingA2DP = !forceReconfigure && routingState == .speakingA2DP
             let errorCode: Int? = await withCheckedContinuation { continuation in
                 audioSessionQueue.async { [self] in
                     do {
-                        try self.configureForPlaybackOnly()
+                        if alreadySpeakingA2DP {
+                            try self.audioSession.setActive(true)
+                        } else {
+                            try self.configureForPlaybackOnly()
+                        }
                         continuation.resume(returning: nil)
                     } catch {
                         let ns = error as NSError
@@ -379,22 +544,30 @@ final class AudioSessionManager {
                     }
                 }
             }
-            if errorCode == nil { currentMode = .playbackOnly }
+            if errorCode == nil {
+                currentMode = .playbackOnly
+                routingState = .speakingA2DP
+            }
             return errorCode
         }
 
-        // Mic is active: preserve `.playAndRecord` Lesson 2 configuration.
+        // Mic is active: preserve `.playAndRecord` Lesson 2 configuration, still ensuring live activation.
         let alreadyOnGlasses = preferGlasses && isBluetoothHFPInputActive && currentDeliveryTarget.isBluetooth
-        if !forceReconfigure && currentMode != .inactive && currentMode != .playbackOnly && (alreadyOnGlasses || !preferGlasses) {
-            if !isBluetoothHFPActive && audioSession.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    audioSessionQueue.async { [self] in
-                        try? self.audioSession.overrideOutputAudioPort(.speaker)
-                        continuation.resume()
+        if !forceReconfigure && routingState == .handsFreeDuplexHFP && (alreadyOnGlasses || !preferGlasses) {
+            let errCode: Int? = await withCheckedContinuation { continuation in
+                audioSessionQueue.async { [self] in
+                    do {
+                        try self.audioSession.setActive(true)
+                        if !self.isBluetoothHFPActive && self.audioSession.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+                            try? self.audioSession.overrideOutputAudioPort(.speaker)
+                        }
+                        continuation.resume(returning: nil)
+                    } catch {
+                        continuation.resume(returning: (error as NSError).code)
                     }
                 }
             }
-            return nil
+            return errCode
         }
 
         let (_, errCode) = await configurePreferredRouteDetailedAsync(preferGlasses: preferGlasses)
@@ -405,6 +578,7 @@ final class AudioSessionManager {
 
     @discardableResult
     func configurePreferredRouteAsync(preferGlasses: Bool) async -> Bool {
+        cancelPendingIdleRevert()
         let (usedGlasses, _) = await configurePreferredRouteDetailedAsync(preferGlasses: preferGlasses)
         return usedGlasses
     }
@@ -437,6 +611,7 @@ final class AudioSessionManager {
         }
         if result.1 == nil {
             currentMode = .voiceChat
+            routingState = .handsFreeDuplexHFP
             lastInputPortUID = audioSession.currentRoute.inputs.first?.uid
         }
         lastActivationErrorCode = result.1
@@ -455,10 +630,14 @@ final class AudioSessionManager {
     }
 
     func deactivateSessionAsync() async {
-        guard currentMode != .inactive else { return }
-        // Never tear down the session while background keepalive is actively protecting a session!
-        guard !SessionBackgroundKeepAlive.shared.isRunning else {
-            AppLog.debug(.audio, "Skipping audio deactivation while background keepalive is active")
+        guard currentMode != .inactive || routingState != .inactive else { return }
+        // While background keepalive is holding an active lease, revert to zero-ducking idleKeepAliveA2DP
+        // instead of tearing down background execution or keeping music ducked!
+        if SessionBackgroundKeepAlive.shared.isRunning {
+            if routingState != .idleKeepAliveA2DP {
+                _ = configureIdleKeepAliveA2DPIfNeeded()
+            }
+            AppLog.debug(.audio, "Kept idleKeepAliveA2DP (0% ducking) active while background lease is held")
             return
         }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -468,18 +647,31 @@ final class AudioSessionManager {
             }
         }
         currentMode = .inactive
+        routingState = .inactive
         AppLog.info(.audio, "Audio session deactivated (idle — A2DP music restored)")
     }
 
-    /// Pure playback route (A2DP stereo to glasses/headphones, or iPhone loud speaker) with `.duckOthers`.
+    /// State 1 (`idleKeepAliveA2DP`): `.playback` / `.default` / `[.mixWithOthers]` — ZERO `.duckOthers`!
+    nonisolated func configureForIdleKeepAliveA2DP() throws {
+        try audioSession.setCategory(
+            .playback,
+            mode: .default,
+            options: [.mixWithOthers]
+        )
+        try audioSession.setActive(true)
+        AppLog.info(.audio, "Configured for idleKeepAliveA2DP (0% ducking) — route: \(currentRouteDescription)")
+    }
+
+    /// State 2 (`speakingA2DP`): Pure playback route (A2DP stereo to glasses/headphones, or iPhone loud speaker)
+    /// with `[.mixWithOthers, .duckOthers]` so music ducks cleanly during speech and un-ducks 400ms later.
     nonisolated func configureForPlaybackOnly() throws {
         try audioSession.setCategory(
             .playback,
             mode: .spokenAudio,
-            options: [.duckOthers]
+            options: [.mixWithOthers, .duckOthers]
         )
         try audioSession.setActive(true)
-        AppLog.info(.audio, "Configured for playback-only (A2DP / loud speaker) — route: \(currentRouteDescription)")
+        AppLog.info(.audio, "Configured for speakingA2DP (A2DP / loud speaker) — route: \(currentRouteDescription)")
     }
 
     // MARK: - Bluetooth HFP Routing (Lesson 2 Invariants Preserved)
@@ -502,6 +694,7 @@ final class AudioSessionManager {
         Task { @MainActor [weak self] in
             self?.lastInputPortUID = uid
             self?.currentMode = .voiceChat
+            self?.routingState = .handsFreeDuplexHFP
         }
         AppLog.info(.audio, "Configured for glasses (Bluetooth HFP): \(hfpInput.portName) — route: \(currentRouteDescription)")
         return true
@@ -526,6 +719,7 @@ final class AudioSessionManager {
         Task { @MainActor [weak self] in
             self?.lastInputPortUID = uid
             self?.currentMode = .voiceChat
+            self?.routingState = .handsFreeDuplexHFP
         }
         AppLog.info(.audio, "Configured for phone (built-in mic + loud speaker) — route: \(currentRouteDescription)")
     }
@@ -549,6 +743,10 @@ final class AudioSessionManager {
             AudioRouteClassifier.PortInfo(portName: $0.portName, portType: $0.portType)
         }
         return AudioRouteClassifier.classify(outputs: ports)
+    }
+
+    nonisolated var currentOutputVolume: Float {
+        audioSession.outputVolume
     }
 
     nonisolated var isBluetoothHFPInputActive: Bool {

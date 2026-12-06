@@ -1,6 +1,7 @@
 // OpenVision - GlassesSettingsView.swift
 // Ray-Ban Meta DAT 1.1.0 settings: registration, MWDAT config diagnostics, live device health
-// (battery/thermal/hinge), capture button link & reconnect, fast stream still vs 12 MP test.
+// (battery/thermal/hinge), Mode-Aware capture button link & reconnect, Zero-Quality-Loss photo test,
+// writable alert binding (§3 fix), and End-to-End Health Check trigger.
 
 import SwiftUI
 import MWDATCore
@@ -8,12 +9,24 @@ import MWDATCore
 struct GlassesSettingsView: View {
     @EnvironmentObject var glassesManager: GlassesManager
     @EnvironmentObject var settingsManager: SettingsManager
+    @ObservedObject private var healthCheck = ConnectionHealthCheckService.shared
 
     @State private var isRegistering: Bool = false
     @State private var errorMessage: String?
     @State private var showingUnregisterConfirmation: Bool = false
     @State private var testPhotoResult: String?
     @State private var isTestingPhoto = false
+
+    private var glassesErrorBinding: Binding<Bool> {
+        Binding(
+            get: { glassesManager.errorMessage != nil },
+            set: { isPresented in
+                if !isPresented {
+                    glassesManager.errorMessage = nil
+                }
+            }
+        )
+    }
 
     var body: some View {
         Form {
@@ -57,7 +70,7 @@ struct GlassesSettingsView: View {
         } message: {
             Text("OpenVision sẽ ngắt khỏi kính. Bạn cần đăng ký lại qua app Meta AI để dùng tiếp.")
         }
-        .alert("Lỗi", isPresented: .constant(glassesManager.errorMessage != nil)) {
+        .alert("Lỗi", isPresented: glassesErrorBinding) {
             Button("OK") { glassesManager.errorMessage = nil }
         } message: {
             if let error = glassesManager.errorMessage { Text(error) }
@@ -180,7 +193,7 @@ struct GlassesSettingsView: View {
                         .multilineTextAlignment(.trailing)
                 }
 
-                Toggle("Tuỳ chỉnh riêng từng kiểu bấm", isOn: $settingsManager.settings.useCustomButtonMapping)
+                Toggle("Tuỳ chỉnh riêng khi rảnh", isOn: $settingsManager.settings.useCustomButtonMapping)
 
                 if settingsManager.settings.useCustomButtonMapping {
                     Picker("Bấm 1 lần", selection: $settingsManager.settings.shortPressAction) {
@@ -195,7 +208,7 @@ struct GlassesSettingsView: View {
                 }
 
                 Toggle(isOn: $settingsManager.settings.captureButtonIncludeTouchpad) {
-                    Text("Nhận cả bàn chạm (chỉ bật nếu nút không phản hồi)")
+                    Text("Nhận cả bàn chạm & vuốt chuyển bước")
                 }
 
                 Button {
@@ -205,7 +218,9 @@ struct GlassesSettingsView: View {
                 }
             }
         } header: {
-            Text("Nút chụp trên kính")
+            Text("Nút chụp trên kính (v4.0 theo chế độ)")
+        } footer: {
+            Text("Khi đang đọc lời giải: nhấn 1 lần = Tạm dừng ↔ Tiếp tục đúng điểm dừng; nhấn 2 lần = Đọc lại (2 lần liên tiếp đọc chậm 0.7×); giữ nút = 6 giây PTT offline.")
         }
     }
 
@@ -215,8 +230,17 @@ struct GlassesSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Chụp ảnh 12 MP (Camera.photo)")
                     Text(settingsManager.settings.fullResolutionPhotos
-                         ? "Rất chậm qua Bluetooth (~30–55 giây), dễ nóng kính nếu chụp nhiều"
-                         : "Tắt (khuyên dùng): chụp nhanh ~1–2 giây, mát và ổn định 60+ lượt")
+                         ? "Ảnh 12 MP nguyên gốc truyền qua Bluetooth (~30–55s)"
+                         : "Tắt (khuyên dùng): ảnh stream nhanh nguyên chất lượng (~1–2s), mát và ổn định 60+ lượt")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Toggle(isOn: $settingsManager.settings.allowLosslessMarginCrop) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cắt viền nền không suy hao (MCU 16×16)")
+                    Text("Mặc định Tắt: giữ 100% ảnh gốc bit-for-bit, tuyệt đối không nén lossy hay hạ độ phân giải")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -237,9 +261,9 @@ struct GlassesSettingsView: View {
             }
             .disabled(isTestingPhoto || glassesManager.isTakingPhoto || glassesManager.connectedDevice == nil)
         } header: {
-            Text("Chất lượng & Tốc độ ảnh")
+            Text("Ảnh Nguyên Chất Lượng (0% Suy Hao)")
         } footer: {
-            Text("Khi kính nóng hoặc pin dưới 15%, app tự động hạ về chụp nhanh để bảo vệ kết nối Bluetooth và loa kính.")
+            Text("Mọi ảnh kính được đẩy nhị phân nguyên gốc qua Gemini Resumable Files API (256 KiB/mảnh) để bỏ phình Base64 mà không bao giờ giảm độ nét chữ.")
         }
     }
 
@@ -283,6 +307,23 @@ struct GlassesSettingsView: View {
 
     private var toolsSection: some View {
         Section {
+            Button {
+                Task { await healthCheck.runHealthCheck() }
+            } label: {
+                HStack {
+                    Label("Kiểm tra toàn bộ kết nối (Kính · Mạng · Loa)", systemImage: "waveform.path.ecg")
+                    Spacer()
+                    if healthCheck.isChecking {
+                        ProgressView()
+                    } else if let report = healthCheck.lastReport {
+                        Text(report.overallStatus.displayName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(report.overallStatus == .green ? Theme.success : (report.overallStatus == .yellow ? Theme.warning : Theme.danger))
+                    }
+                }
+            }
+            .disabled(healthCheck.isChecking)
+
             Button {
                 Task { await glassesManager.openDATGlassesAppUpdate() }
             } label: {
@@ -343,12 +384,16 @@ struct TroubleshootingView: View {
         List {
             Section("Độ ổn định Bluetooth & Loa kính") {
                 TroubleshootingItem(
+                    title: "Kiểm tra kết nối nhanh trước khi làm bài",
+                    solution: "Nhấn giữ nút gọng kính (~1.2s) khi rảnh hoặc bấm thanh Kiểm tra trên màn hình Trực tiếp để đo Kính, Mạng, API và test loa thật."
+                )
+                TroubleshootingItem(
                     title: "Chụp nhiều câu bị mất tiếng trên loa kính",
                     solution: "Tắt chế độ 12 MP (dùng chụp nhanh ~1–2s), bật \"Chế độ Nút kính A2DP\" và \"Giữ kết nối chạy nền\" trong Cài đặt → Ổn định kết nối."
                 )
                 TroubleshootingItem(
                     title: "Bấm đúp nút chụp",
-                    solution: "Đọc lại đáp án gần nhất hoặc phát ngay đáp án đang chờ khi loa kính vừa nối lại."
+                    solution: "Khi rảnh: cưỡng chế đánh thức loa và đọc lại đáp án gần nhất. Khi đang đọc Tự luận: đọc lại bước hiện tại (2 lần liên tiếp đọc chậm 0.7× rõ ngoặc)."
                 )
             }
             Section("Đăng ký") {

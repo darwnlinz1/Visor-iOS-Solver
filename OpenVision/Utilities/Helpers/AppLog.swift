@@ -1,7 +1,11 @@
 // OpenVision - AppLog.swift
-// Centralised logger (PLAN.md §4.7, T2.4): OSLog + 2000-line in-memory ring buffer for the
-// Debug screen + rotating file log + immediate stderr output (for simulator smoke checks).
-// Never log API keys, client tokens, team IDs, or user text unless `verboseLogging` is enabled.
+// Centralised logger (v4.0 — fixes C-05):
+// - OSLog + 2000-line in-memory ring buffer with 100ms batched MainActor coalescing (eliminates
+//   per-line Task spawning & SwiftUI @Published storms).
+// - Persistent async FileHandle on a dedicated utility serial queue with
+//   `FileProtectionType.completeUntilFirstUserAuthentication` (zero open/seek/close per line).
+// - Zero synchronous `FileHandle.standardError.write` on caller threads (all stderr/file I/O async).
+// - Never log API keys, client tokens, team IDs, or sensitive user text unless `verboseLogging` is enabled.
 
 import Foundation
 import OSLog
@@ -81,51 +85,171 @@ struct LogEntry: Identifiable, Equatable, Sendable {
     }
 }
 
-private enum AppLogFileWriter {
-    private static let queue = DispatchQueue(label: "com.openvision.applog.file", qos: .utility)
-    private static let maxBytes: UInt64 = 512 * 1024
+/// Persistent async log file writer running exclusively on a dedicated `.utility` serial queue.
+/// Keeps a single open `FileHandle` across writes, rotates at 512 KiB, and enforces
+/// `FileProtectionType.completeUntilFirstUserAuthentication` on all log files.
+private final class AppLogFileWriter: @unchecked Sendable {
+    static let shared = AppLogFileWriter()
 
-    static var logFileURL: URL {
+    private let queue = DispatchQueue(label: "com.openvision.applog.file", qos: .utility)
+    private let maxBytes: UInt64 = 512 * 1024
+    private var openHandle: FileHandle?
+    private var currentBytes: UInt64 = 0
+
+    var logFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return docs.appendingPathComponent("openvision.log")
     }
 
-    private static var previousLogFileURL: URL {
+    private var previousLogFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return docs.appendingPathComponent("openvision.prev.log")
     }
 
-    static func appendLine(_ line: String) {
-        guard let data = line.data(using: .utf8) else { return }
-        queue.async {
-            let url = logFileURL
+    private init() {}
+
+    func appendLine(_ line: String) {
+        guard let data = line.data(using: .utf8), !data.isEmpty else { return }
+        queue.async { [self] in
+            #if DEBUG
+            try? FileHandle.standardError.write(contentsOf: data)
+            #endif
+            self.writeLocked(data)
+        }
+    }
+
+    func clear() {
+        queue.async { [self] in
+            self.closeHandleLocked()
             let fm = FileManager.default
-            if let attrs = try? fm.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? UInt64,
-               size >= maxBytes {
-                let prev = previousLogFileURL
-                try? fm.removeItem(at: prev)
-                try? fm.moveItem(at: url, to: prev)
+            try? fm.removeItem(at: self.logFileURL)
+            try? fm.removeItem(at: self.previousLogFileURL)
+            self.currentBytes = 0
+        }
+    }
+
+    private func writeLocked(_ data: Data) {
+        let url = logFileURL
+        let fm = FileManager.default
+
+        if openHandle == nil {
+            openOrCreateHandleLocked(at: url, fm: fm)
+        }
+
+        if currentBytes + UInt64(data.count) >= maxBytes {
+            closeHandleLocked()
+            let prev = previousLogFileURL
+            try? fm.removeItem(at: prev)
+            try? fm.moveItem(at: url, to: prev)
+            if fm.fileExists(atPath: prev.path) {
+                try? fm.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: prev.path
+                )
             }
-            if fm.fileExists(atPath: url.path) {
-                if let handle = try? FileHandle(forWritingTo: url) {
-                    _ = try? handle.seekToEnd()
-                    try? handle.write(contentsOf: data)
-                    try? handle.close()
-                }
-            } else {
-                try? data.write(to: url, options: .atomic)
+            openOrCreateHandleLocked(at: url, fm: fm)
+        }
+
+        guard let handle = openHandle else { return }
+        do {
+            try handle.write(contentsOf: data)
+            currentBytes += UInt64(data.count)
+        } catch {
+            // Re-open cleanly once if the descriptor became invalid.
+            closeHandleLocked()
+            openOrCreateHandleLocked(at: url, fm: fm)
+            if let reopened = openHandle {
+                try? reopened.write(contentsOf: data)
+                currentBytes += UInt64(data.count)
             }
         }
     }
 
-    static func clear() {
-        queue.async {
-            let fm = FileManager.default
-            try? fm.removeItem(at: logFileURL)
-            try? fm.removeItem(at: previousLogFileURL)
+    private func openOrCreateHandleLocked(at url: URL, fm: FileManager) {
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(
+                atPath: url.path,
+                contents: nil,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            )
+            currentBytes = 0
+        } else {
+            try? fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? UInt64 {
+                currentBytes = size
+            } else {
+                currentBytes = 0
+            }
+        }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            _ = try? handle.seekToEnd()
+            openHandle = handle
+        }
+    }
+
+    private func closeHandleLocked() {
+        if let handle = openHandle {
+            try? handle.close()
+            openHandle = nil
+        }
+    }
+}
+
+/// Coalesces incoming `LogEntry` items into 100ms batches before waking `@MainActor AppLogStore`.
+private final class AppLogStoreBatcher: @unchecked Sendable {
+    static let shared = AppLogStoreBatcher()
+
+    private let lock = NSLock()
+    private let timerQueue = DispatchQueue(label: "com.openvision.applog.batch", qos: .utility)
+    private let coalesceIntervalSeconds: TimeInterval = 0.10
+    private var pending: [LogEntry] = []
+    private var flushScheduled = false
+
+    private init() {}
+
+    func enqueue(_ entry: LogEntry) {
+        let shouldSchedule: Bool = lock.withLock {
+            pending.append(entry)
+            if pending.count > AppLogStore.maxEntries {
+                pending.removeFirst(pending.count - AppLogStore.maxEntries)
+            }
+            if flushScheduled { return false }
+            flushScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            timerQueue.asyncAfter(deadline: .now() + coalesceIntervalSeconds) { [self] in
+                self.flushNow()
+            }
+        }
+    }
+
+    func flushNow() {
+        let batch: [LogEntry] = lock.withLock {
+            flushScheduled = false
+            guard !pending.isEmpty else { return [] }
+            let copy = pending
+            pending.removeAll(keepingCapacity: true)
+            return copy
+        }
+        guard !batch.isEmpty else { return }
+        Task { @MainActor in
+            AppLogStore.shared.appendBatch(batch)
+        }
+    }
+
+    func drainImmediately() -> [LogEntry] {
+        lock.withLock {
+            flushScheduled = false
+            let copy = pending
+            pending.removeAll(keepingCapacity: true)
+            return copy
         }
     }
 }
@@ -163,9 +287,24 @@ final class AppLogStore: ObservableObject {
         }
     }
 
+    func appendBatch(_ batch: [LogEntry]) {
+        guard !batch.isEmpty else { return }
+        entries.append(contentsOf: batch)
+        if entries.count > Self.maxEntries {
+            entries.removeFirst(entries.count - Self.maxEntries)
+        }
+    }
+
+    /// Flushes any coalesced entries immediately (useful before exporting logs or in unit tests).
+    func flushPending() {
+        let pending = AppLogStoreBatcher.shared.drainImmediately()
+        appendBatch(pending)
+    }
+
     func clear() {
+        _ = AppLogStoreBatcher.shared.drainImmediately()
         entries.removeAll()
-        AppLogFileWriter.clear()
+        AppLogFileWriter.shared.clear()
     }
 
     func filtered(category: LogCategory?, minLevel: LogLevel, query: String) -> [LogEntry] {
@@ -183,6 +322,7 @@ final class AppLogStore: ObservableObject {
     }
 
     func exportText(category: LogCategory? = nil, minLevel: LogLevel = .debug, query: String = "", includeSDKLogs: Bool = false) -> String {
+        flushPending()
         var lines = [
             "OpenVision Log Export — \(ISO8601DateFormatter().string(from: Date()))",
             "App: \(Config.appVersion) (\(Config.buildNumber)) | Model chain: \(GeminiLiveService.modelChain.joined(separator: " -> "))",
@@ -281,12 +421,7 @@ enum AppLog {
             }
         }
         let line = entry.formattedLine + "\n"
-        if let data = line.data(using: .utf8) {
-            FileHandle.standardError.write(data)
-        }
-        AppLogFileWriter.appendLine(line)
-        Task { @MainActor in
-            AppLogStore.shared.append(entry)
-        }
+        AppLogFileWriter.shared.appendLine(line)
+        AppLogStoreBatcher.shared.enqueue(entry)
     }
 }

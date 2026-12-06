@@ -1,16 +1,22 @@
 // OpenVision - VoiceAgentViewModel.swift
-// MVVM orchestrator for OpenVision v3.0:
-// - Ultra-stable connection & audio delivery (`AudioRouteGuardian`, `SessionBackgroundKeepAlive`,
-//   Self-Healing `TTSService`, `glassesOnlyPlayback` + `pendingUndeliveredPlan`).
-// - Real-time spoken & visual `PipelineStatus` / `TurnStage` progress announcements (including
-//   periodic thinking heartbeat) over a dedicated low-priority status lane that NEVER kills answers.
-// - Full v2.1 structured streaming (`AnswerFormat` -> `ReplyAssembler` -> `ReadingEngine`),
-//   Button-First A2DP mode, Meta-album-only `RecentPhotoScanner`, and lean `PhotoPayload`.
+// Master MVVM orchestrator for Visor-iOS-Solver v4.0:
+// - TurnEpoch fencing (`C-02`) guarding every async capture, ImagePrep, network send, delivery & TTS op.
+// - Zero-Silent-Answer Guarantee (§3D / `C-01`): removes audio fast-path, always verifies live playback
+//   route via `AudioSessionManager.verifyLivePlaybackRoute`, eliminates `isVerifyingRouteForAnswer` vs
+//   `onAnswerComplete` race, surfaces low-volume warning, auto-flushes `pendingUndeliveredPlan` on BT return.
+// - 100% Zero-Quality-Loss Capture + Multi-Page `CaptureBundle` (`ImagePrepActor` signed PlanarF blur/DPI
+//   gate + `LosslessJPEGMetadataStripper`, TLS/QUIC prewarm, `sendBundleTurn`, `RecentPhotoScanner` C-04).
+// - Anti-English-Lock (§1.1) via `AnswerFormat.detectLanguage` & full `EssayWireV3Parser` streaming/final IR.
+// - Mode-Aware Glasses Controls (§3C `ModeAwareGlassesRouter`, touchpad swipe, True Bookmark Pause/Resume,
+//   6s offline PTT) & End-to-End `ConnectionHealthCheckService` (Idle Hold ~1.2s / button / voice).
+// - Continuous Spoken Pipeline Telemetry (§3E) mapping every `GeminiTelemetryEvent` + `coalesceKey` Dual-Lane.
+// - Reference-counted `BackgroundExecutionLease`, network recovery Outbox flush, and actual-model metrics.
 
 import Photos
 import UIKit
 import ImageIO
 import CryptoKit
+import Combine
 import SwiftUI
 import Speech
 import AVFoundation
@@ -76,21 +82,31 @@ enum SolverIntent {
     @MainActor
     static func networkFailureMessage(for prompt: String) -> String {
         TTSService.containsVietnamese(prompt)
-            ? "Mạng đang chậm nên mình chưa nhận được câu trả lời. Bạn hỏi lại giúp mình nhé."
-            : "The connection is slow and I didn't get an answer. Please ask again."
+            ? "Mạng đang chậm nên mình chưa nhận được câu trả lời. Bạn nhấn giữ nút kính để kiểm tra kết nối hoặc hỏi lại nhé."
+            : "The connection is slow and I didn't get an answer. Hold the glasses button to run a health check or try again."
     }
 
     @MainActor
-    static func failureMessage(for prompt: String, error: Error, kind: GeminiFailureKind?) -> String {
+    static func failureMessage(
+        for prompt: String,
+        error: Error,
+        kind: GeminiFailureKind?,
+        detail: GeminiFailureDetail? = nil
+    ) -> String {
         if case AIBackendError.notConfigured = error {
             return missingKeyMessage(for: prompt)
         }
         let vi = TTSService.containsVietnamese(prompt) || (TTSService.isLanguageNeutral(prompt) && speaksVietnamese)
+        if detail == .captivePortal {
+            return vi
+                ? "Wi-Fi đang chặn mạng bởi cổng đăng nhập. Bạn tắt Wi-Fi chuyển sang 4G nhé."
+                : "Wi-Fi is blocked by a captive portal. Please switch to cellular."
+        }
         switch kind {
         case .offline:
             return vi
-                ? "Điện thoại đang mất kết nối mạng. Bạn kiểm tra 4G hoặc Wi-Fi rồi thử lại nhé."
-                : "Your phone is offline. Check cellular or Wi-Fi and try again."
+                ? "Mất kết nối mạng, bài đã được lưu và sẽ tự gửi khi có sóng."
+                : "Your phone is offline. The request was saved and will send automatically when back online."
         case .badAPIKey:
             return vi
                 ? "API key Google Gemini không hợp lệ hoặc đã bị khóa. Bạn kiểm tra lại key trong Cài đặt nhé."
@@ -105,7 +121,7 @@ enum SolverIntent {
                 : "Google Gemini servers are overloaded with 503 errors across all keys and models. Please try again shortly."
         case .modelUnavailable:
             return vi
-                ? "Model Gemini tạm không khả dụng trên API key này. Bạn kiểm tra lại trong Google AI Studio nhé."
+                ? "Model Gemini tạm không khả dụng trên API key này. Bạn kiểm tra lại chuỗi model trong Cài đặt nhé."
                 : "The Gemini model is unavailable on this API key."
         case .blockedOrInvalid:
             return vi
@@ -152,7 +168,7 @@ enum SolverIntent {
 
     @MainActor
     static var stillWaitingForResponseMessage: String {
-        speaksVietnamese ? "Agent đang giải bài, bạn đợi thêm chút nhé." : "The agent is still working, please wait."
+        speaksVietnamese ? "AI vẫn đang giải bài, bạn đợi thêm chút nhé." : "AI is still working, please wait."
     }
 
     @MainActor
@@ -177,7 +193,38 @@ private final class MetaAlbumLogState: @unchecked Sendable {
     }
 }
 
-// MARK: - Recent Photo Scanner (Meta / Ray-Ban albums ONLY — fixes B6 / T7.6)
+/// Thread-safe holder for cancelling an in-flight `PHImageRequestID` on timeout or task cancellation (`C-04`).
+private final class PhotoKitRequestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestIDs: [PHImageRequestID] = []
+    private var cancelled = false
+
+    func register(_ id: PHImageRequestID) {
+        guard id != PHInvalidImageRequestID else { return }
+        let shouldCancelImmediately: Bool = lock.withLock {
+            if cancelled { return true }
+            requestIDs.append(id)
+            return false
+        }
+        if shouldCancelImmediately {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+    }
+
+    func cancelAll() {
+        let toCancel: [PHImageRequestID] = lock.withLock {
+            cancelled = true
+            let copy = requestIDs
+            requestIDs.removeAll()
+            return copy
+        }
+        for id in toCancel {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+    }
+}
+
+// MARK: - Recent Photo Scanner (Meta / Ray-Ban albums ONLY — Lesson 6 + C-04 + Zero-Quality-Loss)
 
 @MainActor
 final class RecentPhotoScanner: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
@@ -249,12 +296,17 @@ final class RecentPhotoScanner: NSObject, ObservableObject, PHPhotoLibraryChange
             return cached.data
         }
 
+        let tier = await NetworkQualityActor.shared.currentTier()
+        let allowNetworkDownload = tier <= .fair
+
         let load: Task<Data?, Never>
         if let running = inFlight, running.assetID == newest.id {
             load = running.task
         } else {
             let assetID = newest.id
-            load = Task.detached(priority: .userInitiated) { await Self.loadFullResolution(assetID: assetID) }
+            load = Task.detached(priority: .userInitiated) {
+                await Self.loadFullResolution(assetID: assetID, allowNetworkAccess: allowNetworkDownload)
+            }
             inFlight = (assetID: assetID, task: load)
         }
         let loaded = await load.value
@@ -340,73 +392,103 @@ final class RecentPhotoScanner: NSObject, ObservableObject, PHPhotoLibraryChange
         }
     }
 
-    private nonisolated static func loadFullResolution(assetID: String) async -> Data? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
-            let assets = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
-            guard let asset = assets.firstObject else {
-                continuation.resume(returning: nil)
-                return
-            }
-
-            let options = PHImageRequestOptions()
-            options.isSynchronous = false
-            options.deliveryMode = .highQualityFormat
-            options.isNetworkAccessAllowed = true
-            options.version = .current
-
-            var didResume = false
-            let lock = NSLock()
-            let resumeOnce: (Data?) -> Void = { result in
-                lock.lock()
-                defer { lock.unlock() }
-                if !didResume {
-                    didResume = true
-                    continuation.resume(returning: result)
-                }
-            }
-
-            Task.detached {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                resumeOnce(nil)
-            }
-
-            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
-                if let isDegraded = info?[PHImageResultIsDegradedKey] as? NSNumber, isDegraded.boolValue {
+    /// Loads original full-resolution bytes with C-04 `PHImageRequestID` cancellation, `tier <= .fair`
+    /// iCloud network guard, and 100% Zero-Quality-Loss lossless metadata stripping (never downscaled!).
+    private nonisolated static func loadFullResolution(assetID: String, allowNetworkAccess: Bool) async -> Data? {
+        let requestBox = PhotoKitRequestBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+                let assets = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+                guard let asset = assets.firstObject else {
+                    continuation.resume(returning: nil)
                     return
                 }
-                if let error = info?[PHImageErrorKey] as? Error {
-                    AppLog.error(.photo, "PhotoKit requestImageData error: \(error.localizedDescription)")
-                    resumeOnce(nil)
-                    return
-                }
-                if let rawData = data, !rawData.isEmpty {
-                    let prepared = PhotoPayload.uploadJPEG(from: rawData) ?? rawData
-                    resumeOnce(prepared)
-                } else {
-                    let imgOptions = PHImageRequestOptions()
-                    imgOptions.isSynchronous = false
-                    imgOptions.deliveryMode = .highQualityFormat
-                    imgOptions.isNetworkAccessAllowed = true
-                    PHImageManager.default().requestImage(for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit, options: imgOptions) { img, imgInfo in
-                        if let isImgDegraded = imgInfo?[PHImageResultIsDegradedKey] as? NSNumber, isImgDegraded.boolValue {
-                            return
-                        }
-                        if let img, let fullData = img.jpegData(compressionQuality: PhotoPayload.uploadQuality) {
-                            resumeOnce(fullData)
-                        } else {
-                            resumeOnce(nil)
-                        }
+
+                let options = PHImageRequestOptions()
+                options.isSynchronous = false
+                options.deliveryMode = .highQualityFormat
+                options.isNetworkAccessAllowed = allowNetworkAccess
+                options.version = .current
+
+                var didResume = false
+                let lock = NSLock()
+                let resumeOnce: @Sendable (Data?) -> Void = { result in
+                    lock.lock()
+                    let shouldResume = !didResume
+                    if shouldResume { didResume = true }
+                    lock.unlock()
+                    if shouldResume {
+                        continuation.resume(returning: result)
                     }
                 }
+
+                let timeoutTask = Task.detached {
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    requestBox.cancelAll()
+                    resumeOnce(nil)
+                }
+
+                let reqID = PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
+                    if let isCancelled = info?[PHImageCancelledKey] as? NSNumber, isCancelled.boolValue {
+                        timeoutTask.cancel()
+                        resumeOnce(nil)
+                        return
+                    }
+                    if let isDegraded = info?[PHImageResultIsDegradedKey] as? NSNumber, isDegraded.boolValue {
+                        return
+                    }
+                    if let error = info?[PHImageErrorKey] as? Error {
+                        AppLog.error(.photo, "PhotoKit requestImageData error: \(error.localizedDescription)")
+                        timeoutTask.cancel()
+                        resumeOnce(nil)
+                        return
+                    }
+                    if let rawData = data, !rawData.isEmpty {
+                        timeoutTask.cancel()
+                        // 100% Zero-Quality-Loss: strip JPEG EXIF/COM markers without decoding pixels!
+                        let prepared = PhotoPayload.losslessUploadData(from: rawData)
+                        resumeOnce(prepared)
+                    } else {
+                        let imgOptions = PHImageRequestOptions()
+                        imgOptions.isSynchronous = false
+                        imgOptions.deliveryMode = .highQualityFormat
+                        imgOptions.isNetworkAccessAllowed = allowNetworkAccess
+                        let fallbackID = PHImageManager.default().requestImage(
+                            for: asset,
+                            targetSize: PHImageManagerMaximumSize,
+                            contentMode: .aspectFit,
+                            options: imgOptions
+                        ) { img, imgInfo in
+                            if let isCancelled = imgInfo?[PHImageCancelledKey] as? NSNumber, isCancelled.boolValue {
+                                timeoutTask.cancel()
+                                resumeOnce(nil)
+                                return
+                            }
+                            if let isImgDegraded = imgInfo?[PHImageResultIsDegradedKey] as? NSNumber, isImgDegraded.boolValue {
+                                return
+                            }
+                            timeoutTask.cancel()
+                            if let img, let fullData = img.pngData() ?? img.jpegData(compressionQuality: 1.0) {
+                                resumeOnce(fullData)
+                            } else {
+                                resumeOnce(nil)
+                            }
+                        }
+                        requestBox.register(fallbackID)
+                    }
+                }
+                requestBox.register(reqID)
             }
+        } onCancel: {
+            requestBox.cancelAll()
         }
     }
 }
 
-// MARK: - Photo payload (pure, unit-testable)
+// MARK: - Photo payload (pure, unit-testable — v4.0 Zero-Quality-Loss lossless strip)
 
 enum PhotoPayload {
-    /// Default fast-document upload ceiling (2048 px @ q0.78 -> ~200–350 KB, 4–6× faster over weak 4G).
+    /// Legacy v3 constants retained for unit test compatibility.
     static let uploadMaxDimension = 2048
     static let uploadQuality: CGFloat = 0.78
     static let historyMaxDimension: CGFloat = 1536
@@ -439,7 +521,18 @@ enum PhotoPayload {
         return (width, height, orientation)
     }
 
-    /// Prepares an upright JPEG capped at `maxDimension` and encoded at `quality`.
+    /// Canonical v4.0 Zero-Quality-Loss upload preparation: strips EXIF/COM/thumbnail metadata
+    /// losslessly via `LosslessJPEGMetadataStripper` while preserving 100% original pixels bit-for-bit.
+    static func losslessUploadData(from original: Data) -> Data {
+        guard !original.isEmpty else { return original }
+        if isJPEG(original) {
+            return LosslessJPEGMetadataStripper.strip(original, preserveOrientationTag: true)
+        }
+        return original
+    }
+
+    /// Legacy v3 upload helper retained for existing `BlueprintSolverTests` compatibility.
+    /// Production v4.0 capture paths NEVER call this — they use `losslessUploadData(from:)` and `ImagePrepActor`.
     static func uploadJPEG(
         from original: Data,
         maxDimension: Int = PhotoPayload.uploadMaxDimension,
@@ -465,6 +558,7 @@ enum PhotoPayload {
         return renderJPEG(from: data, maxPixelSize: Int(historyMaxDimension), quality: 0.78) ?? data
     }
 
+    /// Generates small UI preview thumbnails (e.g. 180px) without touching upload bytes.
     static func renderJPEG(from data: Data, maxPixelSize: Int, quality: CGFloat) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
@@ -484,8 +578,6 @@ enum PhotoPayload {
     }
 
     static func fingerprint(_ data: Data) -> Int {
-        // NOTE: Foundation's `Data.hash(into:)` only inspects the first ~80 bytes (identical JPEG headers!).
-        // Hardware-accelerated SHA-256 hashes all bytes in <0.1 ms with zero false duplicate collisions.
         let digest = SHA256.hash(data: data)
         return digest.withUnsafeBytes { raw in
             raw.load(as: Int.self)
@@ -499,10 +591,31 @@ struct LiveTurn: Identifiable, Equatable {
     let id: UUID
     let userText: String
     let photoData: Data?
+    let photoMessage: Message?
     let assistantText: String?
     let readingRecord: ReadingRecord?
     let timestamp: Date
     let isActiveTurn: Bool
+
+    init(
+        id: UUID,
+        userText: String,
+        photoData: Data?,
+        photoMessage: Message? = nil,
+        assistantText: String?,
+        readingRecord: ReadingRecord?,
+        timestamp: Date,
+        isActiveTurn: Bool
+    ) {
+        self.id = id
+        self.userText = userText
+        self.photoData = photoData
+        self.photoMessage = photoMessage
+        self.assistantText = assistantText
+        self.readingRecord = readingRecord
+        self.timestamp = timestamp
+        self.isActiveTurn = isActiveTurn
+    }
 }
 
 enum LiveTurnGrouper {
@@ -532,6 +645,7 @@ enum LiveTurnGrouper {
                     id: msg.id,
                     userText: msg.content,
                     photoData: photoResolver?(msg) ?? msg.photoData,
+                    photoMessage: msg.hasPhoto ? msg : nil,
                     assistantText: assistantMsg?.content,
                     readingRecord: assistantMsg?.reading,
                     timestamp: msg.timestamp,
@@ -542,6 +656,7 @@ enum LiveTurnGrouper {
                     id: msg.id,
                     userText: "",
                     photoData: nil,
+                    photoMessage: nil,
                     assistantText: msg.content,
                     readingRecord: msg.reading,
                     timestamp: msg.timestamp,
@@ -558,6 +673,7 @@ enum LiveTurnGrouper {
                 id: last.id,
                 userText: last.userText,
                 photoData: last.photoData ?? pendingPhotoData,
+                photoMessage: last.photoMessage,
                 assistantText: activePlan.map { $0.segments.map(\.displayText).joined(separator: "\n") },
                 readingRecord: activePlan?.record,
                 timestamp: last.timestamp,
@@ -568,6 +684,7 @@ enum LiveTurnGrouper {
                 id: activePlan?.turnID ?? pendingTurnFallbackID,
                 userText: pendingUserText,
                 photoData: pendingPhotoData,
+                photoMessage: nil,
                 assistantText: activePlan.map { $0.segments.map(\.displayText).joined(separator: "\n") },
                 readingRecord: activePlan?.record,
                 timestamp: Date(),
@@ -618,6 +735,8 @@ final class VoiceAgentViewModel: ObservableObject {
     let soundService = SoundService.shared
     let sessionRecorder = SessionRecorder.shared
     let backgroundKeepAlive = SessionBackgroundKeepAlive.shared
+    let healthCheckService = ConnectionHealthCheckService.shared
+    let wordHighlightStore = WordHighlightStore.shared
 
     // MARK: - Published UI state
 
@@ -636,10 +755,25 @@ final class VoiceAgentViewModel: ObservableObject {
     @Published private(set) var isCapturingFromButton = false
     @Published var thinkingStartedAt: Date? = nil
     @Published private(set) var activePlan: ReadingPlan?
+    @Published private(set) var activeEssayIR: EssayProofIR?
     /// Answer held back when `glassesOnlyPlayback` is enabled and glasses Bluetooth audio dropped.
     /// Automatically played once glasses audio returns or when the wearer double-presses the button.
     @Published private(set) var pendingUndeliveredPlan: ReadingPlan?
     @Published private(set) var currentOutputLabel: String = AudioSessionManager.shared.outputLabel
+    @Published private(set) var turnEpoch: TurnEpoch = TurnEpoch(0)
+    /// Multi-page zero-quality-loss capture queue (1...4 pages, §4).
+    @Published private(set) var pendingCapturePages: [PreparedPage] = []
+    /// Non-nil when `AVAudioSession.outputVolume < 0.05` during answer playback (§3D).
+    @Published var lowVolumeWarningPercent: Int? = nil
+    /// Live network tier from `NetworkQualityActor.shared`.
+    @Published private(set) var currentNetworkTier: NetworkTier = .optimal
+
+    /// Low-frequency reading state mirrored for `VoiceAgentView` so high-frequency word ticks never trigger
+    /// `VoiceAgentView` image re-decodes or `MathPrettyText` re-formatting.
+    @Published private(set) var hasActiveReadingPlan: Bool = false
+    @Published private(set) var activeReadingRecordID: UUID? = nil
+    @Published private(set) var activeReadingSegmentIndex: Int? = nil
+    @Published private(set) var isReadingActivelySpeaking: Bool = false
 
     // MARK: - Internal state
 
@@ -653,8 +787,17 @@ final class VoiceAgentViewModel: ObservableObject {
     private var activeReplyAssembler: ReplyAssembler?
     private var streamingPlan: ReadingPlan?
     private var didStartStreamingReading = false
+    private var deliveredEssaySegmentCount = 0
     private var answerDeliveryGeneration = 0
     private var isVerifyingRouteForAnswer = false
+    private var hasStartedReadingEngineForTurn = false
+    private var pendingFinishReadingAfterRouteCheck = false
+
+    private var pendingBundleID: UUID = UUID()
+    private var glassesRouter = ModeAwareGlassesRouter()
+    private var activeReadingLeaseID: UUID?
+    private var readingStateCancellables = Set<AnyCancellable>()
+    private var networkMonitorTask: Task<Void, Never>?
 
     private var echoSettleTask: Task<Void, Never>?
     private var activityClearTask: Task<Void, Never>?
@@ -691,13 +834,22 @@ final class VoiceAgentViewModel: ObservableObject {
             case .idle: return "Sẵn sàng"
             case .connecting: return "Đang kết nối…"
             case .listening: return "Đang nghe…"
-            case .thinking: return "Agent đang phân tích…"
+            case .thinking: return "AI đang phân tích…"
             case .speaking: return "Đang đọc qua kính…"
             }
         }
     }
 
-    // MARK: - Pipeline Status Announcements (Visual + Non-Preempting Spoken Lane)
+    // MARK: - TurnEpoch Fencing (`C-02`)
+
+    @discardableResult
+    private func advanceTurnEpoch() -> TurnEpoch {
+        turnEpoch = turnEpoch.next()
+        answerDeliveryGeneration &+= 1
+        return turnEpoch
+    }
+
+    // MARK: - Pipeline Status Announcements (Dual-Lane Visual + Continuous Spoken Telemetry §3E)
 
     private func announceStage(
         _ stage: TurnStage,
@@ -714,46 +866,83 @@ final class VoiceAgentViewModel: ObservableObject {
         setLiveActivity(activity, autoClearAfter: seconds)
         AppLog.debug(.pipeline, "Stage -> \(presentation.title) \(presentation.detail ?? "")")
 
-        guard allowSpeech else { return }
+        guard allowSpeech, let cue = presentation.spokenCue else { return }
         let now = Date()
         let isAnswerBusy = readingEngine.isActive || didStartStreamingReading || ttsService.isAnswerLaneActive || isVerifyingRouteForAnswer
+
+        if isAnswerBusy {
+            // Dual-Lane §3E: NEVER cut off an active answer! Defer essential alerts to next segment pause.
+            guard presentation.isEssentialCue else { return }
+            let trimmed = cue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !(lastSpokenCueText == trimmed && now.timeIntervalSince(lastSpokenCueAt) < 4.0) else {
+                return
+            }
+            lastSpokenCueText = trimmed
+            lastSpokenCueAt = now
+            _ = ttsService.speakStatusCue(
+                trimmed,
+                coalesceKey: presentation.coalesceKey,
+                replacePreviousCue: true,
+                deferUntilSegmentPause: true
+            )
+            return
+        }
+
         guard PipelineStatusPolicy.shouldSpeak(
             cue: presentation.spokenCue,
             isEssential: presentation.isEssentialCue,
-            isAnswerActive: isAnswerBusy,
+            isAnswerActive: false,
             lastCueText: lastSpokenCueText,
             secondsSinceLastCue: now.timeIntervalSince(lastSpokenCueAt)
-        ), let cue = presentation.spokenCue else {
+        ) else {
             return
         }
 
         lastSpokenCueText = cue
         lastSpokenCueAt = now
-        enqueueNonPreemptingStatusCue(cue)
+        enqueueNonPreemptingStatusCue(cue, coalesceKey: presentation.coalesceKey)
     }
 
-    private func enqueueNonPreemptingStatusCue(_ cue: String) {
+    private func enqueueNonPreemptingStatusCue(_ cue: String, coalesceKey: String? = nil) {
         let generation = answerDeliveryGeneration
+        let epoch = turnEpoch
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard generation == self.answerDeliveryGeneration else { return }
-            guard !self.readingEngine.isActive, !self.didStartStreamingReading, !self.ttsService.isAnswerLaneActive else {
+            guard generation == self.answerDeliveryGeneration, epoch == self.turnEpoch else { return }
+            if self.readingEngine.isActive || self.didStartStreamingReading || self.ttsService.isAnswerLaneActive {
+                _ = self.ttsService.speakStatusCue(
+                    cue,
+                    coalesceKey: coalesceKey,
+                    replacePreviousCue: true,
+                    deferUntilSegmentPause: true
+                )
                 return
             }
             let verification = await self.prepareAudioForOutput(isStatusCue: true)
-            guard generation == self.answerDeliveryGeneration else { return }
-            guard !self.readingEngine.isActive, !self.didStartStreamingReading, !self.ttsService.isAnswerLaneActive else {
+            guard generation == self.answerDeliveryGeneration, epoch == self.turnEpoch else { return }
+            if self.readingEngine.isActive || self.didStartStreamingReading || self.ttsService.isAnswerLaneActive {
+                _ = self.ttsService.speakStatusCue(
+                    cue,
+                    coalesceKey: coalesceKey,
+                    replacePreviousCue: true,
+                    deferUntilSegmentPause: true
+                )
                 return
             }
             if self.shouldBlockPhoneLeak(for: verification) {
                 return
             }
             self.voiceCommandService.isBargeInPaused = true
-            self.ttsService.speakStatusCue(cue, replacePreviousCue: true)
+            _ = self.ttsService.speakStatusCue(
+                cue,
+                coalesceKey: coalesceKey,
+                replacePreviousCue: true,
+                deferUntilSegmentPause: false
+            )
         }
     }
 
-    private func speakStatusCueAndWait(_ text: String) async {
+    private func speakStatusCueAndWait(_ text: String, coalesceKey: String? = nil) async {
         guard settingsManager.settings.resolvedStatusCueMode != .off else { return }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
@@ -762,7 +951,12 @@ final class VoiceAgentViewModel: ObservableObject {
         voiceCommandService.isBargeInPaused = true
         lastSpokenCueText = clean
         lastSpokenCueAt = Date()
-        ttsService.speakStatusCue(clean, replacePreviousCue: true)
+        _ = ttsService.speakStatusCue(
+            clean,
+            coalesceKey: coalesceKey,
+            replacePreviousCue: true,
+            deferUntilSegmentPause: false
+        )
         let deadline = Date().addingTimeInterval(3.2)
         while ttsService.isSpeaking && Date() < deadline {
             try? await Task.sleep(nanoseconds: 80_000_000)
@@ -774,16 +968,17 @@ final class VoiceAgentViewModel: ObservableObject {
         stopThinkingHeartbeat()
         let interval = settingsManager.settings.clampedThinkingHeartbeatSeconds
         guard interval >= 4 else { return }
+        let epoch = turnEpoch
         thinkingHeartbeatTask = Task { @MainActor [weak self] in
-            var pulse = 1
+            var elapsed = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.turnEpoch == epoch else { return }
                 guard self.gemini.isProcessing, !self.didStartStreamingReading, !self.readingEngine.isActive else {
                     return
                 }
-                self.announceStage(.agentThinking(model: model, keyLabel: keyLabel, hasPhoto: hasPhoto, waitPulse: pulse))
-                pulse += 1
+                elapsed += Int(interval.rounded())
+                self.announceStage(.thinkingHeartbeat(model: model, elapsedSeconds: elapsed))
             }
         }
     }
@@ -828,7 +1023,7 @@ final class VoiceAgentViewModel: ObservableObject {
         didAnnounceThinking = false
     }
 
-    // MARK: - AudioRouteGuardian & Glasses-Only Delivery Protection
+    // MARK: - AudioRouteGuardian & Zero-Silent-Answer Protection (§3D)
 
     private var expectsBluetoothGlassesAudio: Bool {
         settingsManager.settings.preferGlassesMic
@@ -836,13 +1031,37 @@ final class VoiceAgentViewModel: ObservableObject {
     }
 
     private func shouldBlockPhoneLeak(for verification: AudioRouteVerification) -> Bool {
-        // Only hold back playback when glasses are actually paired/connected via DAT AND user enabled glassesOnlyPlayback.
         settingsManager.settings.glassesOnlyPlayback
             && glassesManager.connectedDevice != nil
             && !verification.isGlassesOrBluetoothOutput
     }
 
     private func prepareAudioForOutput(isStatusCue: Bool) async -> AudioRouteVerification {
+        // Always perform live route activation & volume verification first (§3D Root Cause #1 — NEVER skip setActive(true)!).
+        let liveStatus = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+            preferGlasses: expectsBluetoothGlassesAudio,
+            isMicActive: voiceCommandService.isListening
+        )
+        currentOutputLabel = liveStatus.target.shortLabel
+        AudioRouteObserver.shared.refresh()
+
+        if liveStatus.isLowVolume {
+            let pct = liveStatus.outputVolumePercent
+            lowVolumeWarningPercent = pct
+            SoundService.shared.playWarningHapticPulse(count: 2)
+        } else if lowVolumeWarningPercent != nil {
+            lowVolumeWarningPercent = nil
+        }
+
+        if liveStatus.isSessionActive && (!expectsBluetoothGlassesAudio || liveStatus.isBluetoothOutput) {
+            return AudioRouteVerification(
+                target: liveStatus.target,
+                isGlassesOrBluetoothOutput: liveStatus.isBluetoothOutput,
+                activationErrorCode: liveStatus.activationErrorCode,
+                attemptsUsed: 1
+            )
+        }
+
         let retryDelays: [UInt64] = isStatusCue
             ? (expectsBluetoothGlassesAudio ? [200] : [])
             : (expectsBluetoothGlassesAudio ? [250, 600, 1200] : [])
@@ -857,6 +1076,7 @@ final class VoiceAgentViewModel: ObservableObject {
             }
         )
         currentOutputLabel = verification.target.shortLabel
+        AudioRouteObserver.shared.refresh()
         return verification
     }
 
@@ -869,10 +1089,25 @@ final class VoiceAgentViewModel: ObservableObject {
         let leadIn = settingsManager.settings.resolvedStatusCueMode != .off
             ? (buffered.languageCode == "vi" ? "Loa kính đã kết nối lại. Đọc đáp án." : "Glasses speaker reconnected. Reading answer.")
             : nil
-        readingEngine.start(plan: buffered, leadIn: leadIn)
+        startReadingWithRouteGuardian(plan: buffered, leadIn: leadIn)
     }
 
-    // MARK: - Background KeepAlive & Task Guards
+    // MARK: - Background KeepAlive Leases & Task Guards
+
+    private func acquireReadingLeaseIfEnabled() {
+        guard settingsManager.settings.keepSessionAliveInBackground else { return }
+        if activeReadingLeaseID == nil {
+            activeReadingLeaseID = backgroundKeepAlive.acquireLease(reason: .readingAnswer).id
+        }
+        backgroundKeepAlive.recordActivity()
+    }
+
+    private func releaseReadingLease() {
+        if let id = activeReadingLeaseID {
+            activeReadingLeaseID = nil
+            backgroundKeepAlive.releaseLease(id: id)
+        }
+    }
 
     private func ensureSessionKeepAliveIfEnabled() {
         if settingsManager.settings.keepSessionAliveInBackground {
@@ -910,6 +1145,7 @@ final class VoiceAgentViewModel: ObservableObject {
             && settingsManager.settings.usageMode == .study
             && !isSessionActive
             && !isRecording
+            && !voiceCommandService.isPTTActive
     }
 
     private var shouldDeferWakeWordForMusic: Bool {
@@ -919,6 +1155,7 @@ final class VoiceAgentViewModel: ObservableObject {
             && !readingEngine.isActive
             && !ttsService.isSpeaking
             && !isRecording
+            && !voiceCommandService.isPTTActive
     }
 
     private func ensureWakeWordListeningIfEnabled() {
@@ -953,14 +1190,24 @@ final class VoiceAgentViewModel: ObservableObject {
     func onAppear() {
         if !callbacksConfigured {
             callbacksConfigured = true
+            wordHighlightStore.bind(to: readingEngine)
+            bindLowFrequencyReadingState()
             setupVoiceCommandService()
             setupGlassesCallbacks()
             setupReadingEngineCallbacks()
             setupAudioSelfHealingCallbacks()
+            setupHealthCheckService()
+            startNetworkTierMonitor()
         }
+        GeminiLiveService.modelChain = settingsManager.settings.customModelChain
         currentOutputLabel = AudioSessionManager.shared.outputLabel
+        AudioRouteObserver.shared.refresh()
+        if let hingeOpen = glassesManager.deviceHealth.isHingeOpen {
+            backgroundKeepAlive.notifyGlassesHingeState(isClosed: !hingeOpen)
+        }
         applyButtonLinkSetting()
         Task { @MainActor in
+            await ImagePrepActor.shared.purgeExpiredVaultFiles()
             let granted = await RecentPhotoScanner.shared.requestAuthorizationIfNeeded()
             if !granted {
                 errorMessage = "OpenVision cần quyền Ảnh (Toàn bộ ảnh) để đọc ảnh từ album kính Ray-Ban."
@@ -987,10 +1234,199 @@ final class VoiceAgentViewModel: ObservableObject {
             }
         case .active:
             currentOutputLabel = AudioSessionManager.shared.outputLabel
+            AudioRouteObserver.shared.refresh()
             ensureWakeWordListeningIfEnabled()
             deliverPendingPlanIfGlassesAudioReady()
+            Task { await gemini.flushPendingOutbox() }
         default:
             break
+        }
+    }
+
+    // MARK: - Low-Frequency Reading State Mirroring (Zero Word-Tick Churn in VoiceAgentView)
+
+    private func bindLowFrequencyReadingState() {
+        readingEngine.$plan
+            .map { $0 != nil }
+            .removeDuplicates()
+            .sink { [weak self] hasPlan in
+                self?.hasActiveReadingPlan = hasPlan
+            }
+            .store(in: &readingStateCancellables)
+
+        readingEngine.$plan
+            .map { $0?.turnID }
+            .removeDuplicates()
+            .sink { [weak self] id in
+                self?.activeReadingRecordID = id
+            }
+            .store(in: &readingStateCancellables)
+
+        readingEngine.$currentSegmentIndex
+            .combineLatest(readingEngine.$state)
+            .map { idx, state -> Int? in
+                state.isActive ? idx : nil
+            }
+            .removeDuplicates()
+            .sink { [weak self] idx in
+                self?.activeReadingSegmentIndex = idx
+            }
+            .store(in: &readingStateCancellables)
+
+        readingEngine.$state
+            .map { $0 == .reading }
+            .removeDuplicates()
+            .sink { [weak self] reading in
+                self?.isReadingActivelySpeaking = reading
+            }
+            .store(in: &readingStateCancellables)
+    }
+
+    // MARK: - Network Quality Monitor & Outbox Auto-Flush
+
+    private func startNetworkTierMonitor() {
+        networkMonitorTask?.cancel()
+        networkMonitorTask = Task { @MainActor [weak self] in
+            var previousTier: NetworkTier? = nil
+            for await snapshot in NetworkQualityActor.shared.networkTierStream {
+                guard !Task.isCancelled, let self else { return }
+                self.currentNetworkTier = snapshot.tier
+                if previousTier == .offline && snapshot.tier < .offline && snapshot.isSatisfied {
+                    AppLog.info(.gemini, "Network recovered (\(snapshot.tier.shortCode)) — flushing pending offline Outbox")
+                    Task { await self.gemini.flushPendingOutbox() }
+                }
+                previousTier = snapshot.tier
+            }
+        }
+    }
+
+    // MARK: - Connection Health Check Service Wiring (§3C)
+
+    private func setupHealthCheckService() {
+        healthCheckService.glassesProbe = { [weak self] in
+            let snap = await GlassesManager.shared.healthSnapshot(autoResumeIfPaused: true)
+            if let closed = snap.hingeClosed {
+                self?.backgroundKeepAlive.notifyGlassesHingeState(isClosed: closed)
+            }
+            return snap
+        }
+
+        healthCheckService.audioRouteProbe = { [weak self] in
+            let preferGlasses = self?.expectsBluetoothGlassesAudio ?? SettingsManager.shared.settings.preferGlassesMic
+            let micActive = VoiceCommandService.shared.isListening
+            let status = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                preferGlasses: preferGlasses,
+                isMicActive: micActive
+            )
+            self?.currentOutputLabel = status.target.shortLabel
+            AudioRouteObserver.shared.refresh()
+            return status
+        }
+
+        healthCheckService.networkProbe = {
+            let totalKeys = await MainActor.run {
+                GeminiLiveService.parseKeys(SettingsManager.shared.settings.geminiAPIKey).count
+            }
+            async let probeResult = GeminiLiveService.shared.probeNetworkHealth()
+            async let healthyKeys = GeminiLiveService.shared.healthyAPIKeyCount()
+            let (probe, healthyCount) = await (probeResult, healthyKeys)
+            return Self.mapConnectionProbeToHealthResult(
+                probe,
+                healthyKeyCount: healthyCount,
+                totalKeyCount: totalKeys
+            )
+        }
+
+        healthCheckService.ttsSelfTest = { summary in
+            await TTSService.shared.speakSelfTestAndAwaitStart(
+                text: summary,
+                languageCode: "vi-VN",
+                timeout: 4.2
+            )
+        }
+
+        healthCheckService.warningHapticTrigger = { pulses in
+            SoundService.shared.playWarningHapticPulse(count: pulses)
+        }
+    }
+
+    private nonisolated static func mapConnectionProbeToHealthResult(
+        _ probe: ConnectionProbeResult,
+        healthyKeyCount: Int,
+        totalKeyCount: Int
+    ) -> NetworkProbeResult {
+        let lowerType = probe.networkType.lowercased()
+        let kind: HealthNetworkKind
+        if probe.captivePortal {
+            kind = .captivePortal
+        } else if !probe.reachable || probe.tier == .offline {
+            kind = .offline
+        } else if lowerType.contains("wi-fi") || lowerType.contains("wifi") {
+            kind = .wifi
+        } else if lowerType.contains("5g") {
+            kind = .cellular5G
+        } else if lowerType.contains("3g") {
+            kind = .cellular3G
+        } else if lowerType.contains("4g") || lowerType.contains("cellular") {
+            kind = .cellular4G
+        } else {
+            kind = .unknown
+        }
+
+        let healthTier: HealthNetworkTier
+        switch probe.tier {
+        case .optimal: healthTier = .t1Optimal
+        case .fair: healthTier = .t2Fair
+        case .poor: healthTier = .t3Poor
+        case .extreme: healthTier = .t4Extreme
+        case .offline: healthTier = .t5Offline
+        }
+
+        let lowerProto = probe.httpProtocol.lowercased()
+        let httpProto: HealthHTTPProtocol
+        if lowerProto.contains("h3") || lowerProto.contains("3") || lowerProto.contains("quic") {
+            httpProto = .http3
+        } else if lowerProto.contains("h2") || lowerProto.contains("2") {
+            httpProto = .http2
+        } else if lowerProto.contains("1") {
+            httpProto = .http1
+        } else {
+            httpProto = .unknown
+        }
+
+        return NetworkProbeResult(
+            connectionKind: kind,
+            tier: healthTier,
+            rttMs: probe.rttMs,
+            httpProtocol: httpProto,
+            healthyAPIKeyCount: healthyKeyCount,
+            totalAPIKeyCount: totalKeyCount,
+            isCaptivePortal: probe.captivePortal
+        )
+    }
+
+    /// Runs the 1–1.5s End-to-End Connection Health Check (Glasses + Audio Route + Network/API + Live TTS self-test).
+    func runConnectionHealthCheck() {
+        guard !healthCheckService.isChecking else { return }
+        HapticFeedback.medium()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.voiceCommandService.isBargeInPaused = true
+            let report = await self.healthCheckService.runHealthCheck()
+            self.currentOutputLabel = report.glassesAndAudio.audioTarget.shortLabel
+            if report.glassesAndAudio.isLowVolume {
+                self.lowVolumeWarningPercent = report.glassesAndAudio.outputVolumePercent
+            } else {
+                self.lowVolumeWarningPercent = nil
+            }
+            let summaryLabel: String
+            switch report.overallStatus {
+            case .green: summaryLabel = "Kết nối ổn định (\(report.elapsedMs) ms)"
+            case .yellow: summaryLabel = "Có cảnh báo kết nối (\(report.elapsedMs) ms)"
+            case .red: summaryLabel = "Phát hiện lỗi kết nối (\(report.elapsedMs) ms)"
+            }
+            self.flashStatusMessage(summaryLabel, duration: 3.5)
+            self.scheduleEchoSettleAndResume()
         }
     }
 
@@ -1004,7 +1440,7 @@ final class VoiceAgentViewModel: ObservableObject {
                 agentState = .speaking
             }
         } else {
-            // N8: NEVER re-open isBargeInPaused here immediately! `scheduleEchoSettleAndResume()` waits >= 350ms.
+            // Lesson 4 / N8: NEVER re-open isBargeInPaused here immediately! `scheduleEchoSettleAndResume()` waits >= 350ms.
             if !ttsService.isAnswerLaneActive && (isCapturingFromButton || gemini.isProcessing || readingEngine.isActive) {
                 return
             }
@@ -1079,9 +1515,12 @@ final class VoiceAgentViewModel: ObservableObject {
             } else {
                 self.isRepeatingViaGlasses = false
                 self.agentState = .idle
+                self.releaseReadingLease()
                 if let stage = self.liveActivity?.stage {
                     switch stage {
-                    case .speakingAnswer, .agentThinking, .uploadingPhoto, .agentResponding, .listeningFollowUp:
+                    case .speakingAnswer, .agentThinking, .uploadingPhoto, .uploadingProgress, .uploadCompleted,
+                         .analyzingProblem, .verifyingMath, .thinkingHeartbeat, .agentResponding, .aiResponding,
+                         .responseProgress, .responseCompleted, .listeningFollowUp:
                         self.setLiveActivity(nil)
                     default:
                         break
@@ -1126,8 +1565,8 @@ final class VoiceAgentViewModel: ObservableObject {
         } else {
             Task { @MainActor in
                 _ = await prepareAudioForOutput(isStatusCue: true)
-                backgroundKeepAlive.start()
-                flashStatusMessage("Đang giữ kết nối loa kính chạy nền (ổn định khi khoá máy)")
+                _ = backgroundKeepAlive.acquireLease(reason: .manualKeepAlive)
+                flashStatusMessage("Đang giữ kết nối loa kính chạy nền (0% bóp tiếng nhạc)")
             }
         }
     }
@@ -1185,12 +1624,14 @@ final class VoiceAgentViewModel: ObservableObject {
 
         if !forceRestart && voiceCommandService.isListening && routeAcceptable {
             currentOutputLabel = AudioSessionManager.shared.outputLabel
+            AudioRouteObserver.shared.refresh()
             return
         }
         let wasListening = voiceCommandService.isListening
         if wasListening { voiceCommandService.stopListening() }
         _ = await AudioSessionManager.shared.configurePreferredRouteAsync(preferGlasses: wantsGlasses)
         currentOutputLabel = AudioSessionManager.shared.outputLabel
+        AudioRouteObserver.shared.refresh()
         if wasListening {
             do {
                 try voiceCommandService.startListening()
@@ -1208,6 +1649,7 @@ final class VoiceAgentViewModel: ObservableObject {
     }
 
     func stopSession() {
+        advanceTurnEpoch()
         stopThinkingHeartbeat()
         Task {
             await gemini.disconnect()
@@ -1218,11 +1660,16 @@ final class VoiceAgentViewModel: ObservableObject {
 
         readingEngine.stop()
         ttsService.stop()
+        releaseReadingLease()
         activeTurnID = nil
         historyAwaitingReply = false
         streamingPlan = nil
         activeReplyAssembler = nil
         didStartStreamingReading = false
+        deliveredEssaySegmentCount = 0
+        hasStartedReadingEngineForTurn = false
+        pendingFinishReadingAfterRouteCheck = false
+        isVerifyingRouteForAnswer = false
         isRepeatingViaGlasses = false
         isSessionActive = false
         agentState = .idle
@@ -1242,16 +1689,22 @@ final class VoiceAgentViewModel: ObservableObject {
     }
 
     private func performFullStop() {
+        advanceTurnEpoch()
         stopThinkingHeartbeat()
         MetricsCollector.shared.markInterrupted()
         MetricsCollector.shared.markSpokeDone()
         readingEngine.stop()
         ttsService.stop()
+        releaseReadingLease()
         activeTurnID = nil
         historyAwaitingReply = false
         streamingPlan = nil
         activeReplyAssembler = nil
         didStartStreamingReading = false
+        deliveredEssaySegmentCount = 0
+        hasStartedReadingEngineForTurn = false
+        pendingFinishReadingAfterRouteCheck = false
+        isVerifyingRouteForAnswer = false
         isRepeatingViaGlasses = false
         Task { await gemini.interrupt() }
 
@@ -1272,13 +1725,18 @@ final class VoiceAgentViewModel: ObservableObject {
     }
 
     func startNewConversation() {
+        advanceTurnEpoch()
         stopThinkingHeartbeat()
         readingEngine.stop()
         ttsService.stop()
+        releaseReadingLease()
         activePlan = nil
+        activeEssayIR = nil
         pendingUndeliveredPlan = nil
         activePlanPhotoID = nil
         streamingPlan = nil
+        pendingCapturePages.removeAll()
+        pendingBundleID = UUID()
         userTranscript = ""
         aiTranscript = ""
         activePhotoContext = nil
@@ -1286,6 +1744,7 @@ final class VoiceAgentViewModel: ObservableObject {
         isRepeatingViaGlasses = false
         errorMessage = nil
         statusMessage = nil
+        lowVolumeWarningPercent = nil
         setLiveActivity(nil)
         endBackgroundWork()
         ConversationManager.shared.startNewConversation()
@@ -1298,12 +1757,23 @@ final class VoiceAgentViewModel: ObservableObject {
         AudioSessionManager.shared.onMediaServicesReset = { [weak self] in
             guard let self else { return }
             self.currentOutputLabel = AudioSessionManager.shared.outputLabel
+            AudioRouteObserver.shared.refresh()
             self.ttsService.handleMediaServicesReset()
             self.voiceCommandService.handleMediaServicesReset()
+        }
+        AudioSessionManager.shared.onInterruptionBegan = { [weak self] in
+            guard let self else { return }
+            if self.readingEngine.state == .reading {
+                self.readingEngine.pause()
+            }
+            if self.agentState == .speaking {
+                self.agentState = .idle
+            }
         }
         AudioSessionManager.shared.onInterruptionEnded = { [weak self] _ in
             guard let self else { return }
             self.currentOutputLabel = AudioSessionManager.shared.outputLabel
+            AudioRouteObserver.shared.refresh()
             self.deliverPendingPlanIfGlassesAudioReady()
         }
         ttsService.onNeedAudioRouteRecovery = { [weak self] in
@@ -1312,18 +1782,28 @@ final class VoiceAgentViewModel: ObservableObject {
             }
             return await self.prepareAudioForOutput(isStatusCue: false)
         }
+        ttsService.onLowVolumeWarning = { [weak self] volume in
+            guard let self else { return }
+            let percent = Int((min(max(volume, 0), 1) * 100).rounded())
+            self.lowVolumeWarningPercent = percent
+            HapticFeedback.warning()
+            SoundService.shared.playWarningHapticPulse(count: 2)
+            AppLog.warning(.audio, "Low output volume detected (\(percent)%) — showing warning banner")
+        }
     }
 
     private func setupReadingEngineCallbacks() {
         readingEngine.onWillStartSpeaking = { [weak self] in
             guard let self else { return }
             self.stopThinkingHeartbeat()
+            self.acquireReadingLeaseIfEnabled()
             self.agentState = .speaking
             self.voiceCommandService.isBargeInPaused = true
             self.updateReadingLiveActivity()
         }
         readingEngine.onSegmentStarted = { [weak self] _ in
             guard let self else { return }
+            self.backgroundKeepAlive.recordActivity()
             self.voiceCommandService.resetBufferForNewSegment()
             self.updateReadingLiveActivity()
         }
@@ -1339,11 +1819,18 @@ final class VoiceAgentViewModel: ObservableObject {
         readingEngine.onReadingFinished = { [weak self] in
             guard let self else { return }
             self.isRepeatingViaGlasses = false
+            self.releaseReadingLease()
             if case .speakingAnswer? = self.liveActivity?.stage {
                 self.setLiveActivity(nil)
             }
             MetricsCollector.shared.markSpokeDone()
             self.scheduleEchoSettleAndResume()
+        }
+        readingEngine.onHealthCheckRequested = { [weak self] in
+            self?.runConnectionHealthCheck()
+        }
+        readingEngine.onCaptureNextPageRequested = { [weak self] in
+            Task { await self?.captureNextPage() }
         }
     }
 
@@ -1351,10 +1838,19 @@ final class VoiceAgentViewModel: ObservableObject {
         HapticFeedback.light()
         if command == .stop {
             readingEngine.stop()
+            releaseReadingLease()
             isRepeatingViaGlasses = false
             setLiveActivity(nil)
             Task { await gemini.interrupt() }
             scheduleEchoSettleAndResume()
+            return
+        }
+        if command == .healthCheck {
+            runConnectionHealthCheck()
+            return
+        }
+        if command == .captureNextPage {
+            Task { await captureNextPage() }
             return
         }
         readingEngine.apply(command)
@@ -1412,6 +1908,10 @@ final class VoiceAgentViewModel: ObservableObject {
             self?.handleReadingCommand(command)
         }
 
+        voiceCommandService.onHealthCheckCommand = { [weak self] in
+            self?.runConnectionHealthCheck()
+        }
+
         voiceCommandService.onWakeWordDetected = { [weak self] in
             guard let self else { return }
             AppLog.info(.voice, "Wake word detected")
@@ -1427,6 +1927,7 @@ final class VoiceAgentViewModel: ObservableObject {
                 self.echoSettleTask?.cancel()
                 self.readingEngine.stop()
                 self.ttsService.stop()
+                self.releaseReadingLease()
                 self.echoSettleTask?.cancel()
                 self.voiceCommandService.isBargeInPaused = false
                 Task { await self.gemini.interrupt() }
@@ -1449,8 +1950,9 @@ final class VoiceAgentViewModel: ObservableObject {
             AppLog.info(.voice, "Command captured (\(command.count) chars)")
             AppLog.debug(.voice, "Command text: \(command)", sensitive: true)
 
-            guard self.isSessionActive else {
-                AppLog.debug(.voice, "Ignoring command — session not active")
+            if let globalCmd = ReadingCommand.parse(command),
+               globalCmd == .healthCheck || globalCmd == .captureNextPage {
+                self.handleReadingCommand(globalCmd)
                 return
             }
 
@@ -1461,13 +1963,23 @@ final class VoiceAgentViewModel: ObservableObject {
                 return
             }
 
+            guard self.isSessionActive || self.voiceCommandService.isPTTActive else {
+                AppLog.debug(.voice, "Ignoring command — session not active")
+                return
+            }
+
+            self.advanceTurnEpoch()
             self.isRepeatingViaGlasses = false
             self.userTranscript = command
             self.endSessionAfterSpeaking = false
             self.activeTurnID = UUID()
             self.activeTurnCommand = command
 
-            MetricsCollector.shared.markCommit(backend: "gemini", model: GeminiLiveService.modelName, ttsEngine: "apple")
+            MetricsCollector.shared.markCommit(
+                backend: "gemini",
+                model: self.gemini.lastUsedModel ?? GeminiLiveService.modelName,
+                ttsEngine: "apple"
+            )
             self.historyAwaitingReply = true
 
             Task { await self.sendCommand(command) }
@@ -1480,6 +1992,7 @@ final class VoiceAgentViewModel: ObservableObject {
             MetricsCollector.shared.markInterrupted()
             self.readingEngine.stop()
             self.ttsService.stop()
+            self.releaseReadingLease()
             Task { await self.gemini.interrupt() }
         }
 
@@ -1494,6 +2007,8 @@ final class VoiceAgentViewModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.currentOutputLabel = AudioSessionManager.shared.outputLabel
+                AudioRouteObserver.shared.refresh()
+                // §3D: Auto-flush `pendingUndeliveredPlan` immediately when Bluetooth reconnects!
                 self.deliverPendingPlanIfGlassesAudioReady()
                 if self.isSessionActive || self.voiceCommandService.isListening {
                     AppLog.info(.audio, "Audio route changed — reapplying preferred route")
@@ -1519,6 +2034,11 @@ final class VoiceAgentViewModel: ObservableObject {
         let old = lastAppliedSettings
         lastAppliedSettings = newSettings
         readingEngine.refreshConfigFromSettings()
+
+        if newSettings.customModelChain != old.customModelChain {
+            GeminiLiveService.modelChain = newSettings.customModelChain
+            AppLog.info(.settings, "Synced Gemini modelChain -> \(GeminiLiveService.modelChain.joined(separator: " -> "))")
+        }
 
         if !newSettings.keepSessionAliveInBackground && backgroundKeepAlive.isRunning {
             backgroundKeepAlive.stop()
@@ -1558,20 +2078,20 @@ final class VoiceAgentViewModel: ObservableObject {
             }
         }
 
-        // Streamed v2.1 structured sections (T4.2 + T4.3 + AudioRouteGuardian check right before speaking).
+        // Streamed v2.1 structured sections (Lesson 4 + Race-free RouteGuardian).
         gemini.onPartialAnswer = { [weak self] (partial: ParsedAnswer) in
-            guard let self else { return }
-            guard self.isSessionActive || self.activeTurnID != nil else { return }
-            guard !partial.requestsCapture else { return }
+            guard let self, self.isSessionActive || self.activeTurnID != nil, !partial.requestsCapture else { return }
 
             if !self.didStartStreamingReading {
                 guard !partial.sections.isEmpty else { return }
                 // Blueprint lesson 4: .speaking + isBargeInPaused BEFORE queueing speech!
                 self.stopThinkingHeartbeat()
-                self.answerDeliveryGeneration += 1
+                self.answerDeliveryGeneration &+= 1
                 self.agentState = .speaking
                 self.voiceCommandService.isBargeInPaused = true
                 self.didStartStreamingReading = true
+                self.hasStartedReadingEngineForTurn = false
+                self.pendingFinishReadingAfterRouteCheck = false
 
                 let lang = self.detectReplyLanguage(sections: partial.sections, fallbackQuestion: self.activeTurnCommand)
                 let assembler = ReplyAssembler(languageCode: lang, readLineNumbers: self.settingsManager.settings.readLineNumbers)
@@ -1583,11 +2103,8 @@ final class VoiceAgentViewModel: ObservableObject {
                 self.activePlanPhotoID = self.activePhotoContext?.id
                 self.aiTranscript = plan.segments.map(\.displayText).joined(separator: "\n")
                 MetricsCollector.shared.markFirstToken()
-
                 let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
-                    ? (lang == "vi" ? "Agent đang phản hồi." : "Agent is responding.")
-                    : nil
-
+                    ? (lang == "vi" ? "AI đang phản hồi." : "AI is responding.") : nil
                 self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn)
                 return
             }
@@ -1600,56 +2117,172 @@ final class VoiceAgentViewModel: ObservableObject {
             if !added.isEmpty {
                 if self.pendingUndeliveredPlan != nil {
                     self.pendingUndeliveredPlan = plan
-                } else if !self.isVerifyingRouteForAnswer {
+                } else if self.hasStartedReadingEngineForTurn && !self.isVerifyingRouteForAnswer {
                     self.readingEngine.append(added, answerType: plan.answerType)
                 }
             }
         }
 
-        // Final v2.1 reply + finishReason (N12).
+        // Streamed v4.0 EssayWireV3 structured IR (never passes raw @META tags to AnswerFormat).
+        gemini.onPartialEssayWire = { [weak self] (partialIR: EssayProofIR) in
+            guard let self else { return }
+            guard self.isSessionActive || self.activeTurnID != nil else { return }
+            guard !partialIR.requestsCapture else { return }
+
+            let turnID = self.activeTurnID ?? UUID()
+            var compiled = partialIR.compileReadingPlan(
+                turnID: turnID,
+                readLineNumbers: self.settingsManager.settings.readLineNumbers
+            )
+            compiled.isComplete = false
+            guard !compiled.segments.isEmpty else { return }
+
+            self.activeEssayIR = partialIR
+
+            if !self.didStartStreamingReading {
+                // Lesson 4: .speaking + isBargeInPaused BEFORE queueing speech!
+                self.stopThinkingHeartbeat()
+                self.answerDeliveryGeneration &+= 1
+                self.agentState = .speaking
+                self.voiceCommandService.isBargeInPaused = true
+                self.didStartStreamingReading = true
+                self.hasStartedReadingEngineForTurn = false
+                self.pendingFinishReadingAfterRouteCheck = false
+                self.deliveredEssaySegmentCount = compiled.segments.count
+                self.streamingPlan = compiled
+                self.activePlan = compiled
+                self.activePlanPhotoID = self.activePhotoContext?.id
+                self.aiTranscript = compiled.segments.map(\.displayText).joined(separator: "\n")
+                MetricsCollector.shared.markFirstToken()
+
+                let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
+                    ? (compiled.languageCode == "vi" ? "AI đang phản hồi." : "AI is responding.")
+                    : nil
+                self.startReadingWithRouteGuardian(plan: compiled, leadIn: leadIn)
+                return
+            }
+
+            self.streamingPlan = compiled
+            self.activePlan = compiled
+            self.aiTranscript = compiled.segments.map(\.displayText).joined(separator: "\n")
+            if compiled.segments.count > self.deliveredEssaySegmentCount {
+                let added = Array(compiled.segments[self.deliveredEssaySegmentCount...])
+                self.deliveredEssaySegmentCount = compiled.segments.count
+                if self.pendingUndeliveredPlan != nil {
+                    self.pendingUndeliveredPlan = compiled
+                } else if self.hasStartedReadingEngineForTurn && !self.isVerifyingRouteForAnswer {
+                    self.readingEngine.append(added, answerType: compiled.answerType)
+                }
+            }
+        }
+
+        // Final reply (supports both EssayWireV3 & legacy v2.1 AnswerFormat + Race-Free Route Verification!).
         gemini.onAnswerComplete = { [weak self] (raw: String, finishReason: String?) in
             guard let self else { return }
             guard self.isSessionActive || self.activeTurnID != nil else { return }
             self.stopThinkingHeartbeat()
 
-            let parsed = AnswerFormat.parse(raw, finishReason: finishReason)
-            if parsed.requestsCapture {
-                MetricsCollector.shared.abandonTurn()
-                return
+            if let actualModel = self.gemini.lastUsedModel {
+                MetricsCollector.shared.markCommit(backend: "gemini", model: actualModel, ttsEngine: "apple")
             }
 
-            MetricsCollector.shared.markFirstToken()
-            MetricsCollector.shared.markGenerationDone()
+            let turnID = self.activeTurnID ?? UUID()
+            let readLineNums = self.settingsManager.settings.readLineNumbers
+            let isWireV3 = EssayWireV3Parser.isEssayWireV3(raw)
+            var finalPlan: ReadingPlan
+            var endsConversation = false
 
-            let finalPlan: ReadingPlan
-            if self.didStartStreamingReading, let assembler = self.activeReplyAssembler, var plan = self.streamingPlan {
-                let tail = assembler.finish(&plan, with: parsed)
-                self.streamingPlan = plan
-                finalPlan = plan
-                if self.pendingUndeliveredPlan != nil {
-                    self.pendingUndeliveredPlan = finalPlan
-                } else if !self.isVerifyingRouteForAnswer {
-                    if !tail.isEmpty {
-                        self.readingEngine.append(tail, answerType: plan.answerType)
-                    }
-                    self.readingEngine.finishAppending(answerType: plan.answerType)
+            if isWireV3 {
+                let ir = EssayWireV3Parser.parse(raw, finishReason: finishReason)
+                if ir.requestsCapture {
+                    MetricsCollector.shared.abandonTurn()
+                    return
                 }
-            } else {
-                let lang = self.detectReplyLanguage(sections: parsed.sections, fallbackQuestion: self.activeTurnCommand)
-                let assembler = ReplyAssembler(languageCode: lang, readLineNumbers: self.settingsManager.settings.readLineNumbers)
-                let plan = assembler.plan(turnID: self.activeTurnID ?? UUID(), parsed: parsed)
-                finalPlan = plan
-                if !plan.segments.isEmpty {
-                    // Lesson 4: .speaking + isBargeInPaused BEFORE queueing speech!
-                    self.answerDeliveryGeneration += 1
+                self.activeEssayIR = ir
+                endsConversation = ir.endsConversation
+                MetricsCollector.shared.markFirstToken()
+                MetricsCollector.shared.markGenerationDone()
+
+                finalPlan = EssayWireV3Parser.parseToReadingPlan(
+                    raw,
+                    turnID: turnID,
+                    fallbackLanguageCode: SolverIntent.speaksVietnamese ? "vi" : "en",
+                    readLineNumbers: readLineNums,
+                    finishReason: finishReason
+                )
+
+                if self.didStartStreamingReading {
+                    self.streamingPlan = finalPlan
+                    if self.pendingUndeliveredPlan != nil {
+                        self.pendingUndeliveredPlan = finalPlan
+                    } else if self.isVerifyingRouteForAnswer || !self.hasStartedReadingEngineForTurn {
+                        self.pendingFinishReadingAfterRouteCheck = true
+                    } else {
+                        if finalPlan.segments.count > self.deliveredEssaySegmentCount {
+                            let tail = Array(finalPlan.segments[self.deliveredEssaySegmentCount...])
+                            self.deliveredEssaySegmentCount = finalPlan.segments.count
+                            self.readingEngine.append(tail, answerType: finalPlan.answerType)
+                        }
+                        self.readingEngine.finishAppending(answerType: finalPlan.answerType)
+                    }
+                } else if !finalPlan.segments.isEmpty {
+                    self.answerDeliveryGeneration &+= 1
                     self.agentState = .speaking
                     self.voiceCommandService.isBargeInPaused = true
+                    self.streamingPlan = finalPlan
+                    self.hasStartedReadingEngineForTurn = false
+                    self.pendingFinishReadingAfterRouteCheck = true
                     let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
-                        ? (lang == "vi" ? "Agent đang phản hồi." : "Agent is responding.")
+                        ? (finalPlan.languageCode == "vi" ? "AI đang phản hồi." : "AI is responding.")
                         : nil
-                    self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn)
+                    self.startReadingWithRouteGuardian(plan: finalPlan, leadIn: leadIn)
                 } else {
                     MetricsCollector.shared.abandonTurn()
+                }
+            } else {
+                let parsed = AnswerFormat.parse(raw, finishReason: finishReason)
+                if parsed.requestsCapture {
+                    MetricsCollector.shared.abandonTurn()
+                    return
+                }
+                endsConversation = parsed.endsConversation
+                MetricsCollector.shared.markFirstToken()
+                MetricsCollector.shared.markGenerationDone()
+
+                if self.didStartStreamingReading, let assembler = self.activeReplyAssembler, var plan = self.streamingPlan {
+                    let tail = assembler.finish(&plan, with: parsed)
+                    self.streamingPlan = plan
+                    finalPlan = plan
+                    if self.pendingUndeliveredPlan != nil {
+                        self.pendingUndeliveredPlan = finalPlan
+                    } else if self.isVerifyingRouteForAnswer || !self.hasStartedReadingEngineForTurn {
+                        self.pendingFinishReadingAfterRouteCheck = true
+                    } else {
+                        if !tail.isEmpty {
+                            self.readingEngine.append(tail, answerType: plan.answerType)
+                        }
+                        self.readingEngine.finishAppending(answerType: plan.answerType)
+                    }
+                } else {
+                    let lang = self.detectReplyLanguage(sections: parsed.sections, fallbackQuestion: self.activeTurnCommand)
+                    let assembler = ReplyAssembler(languageCode: lang, readLineNumbers: readLineNums)
+                    let plan = assembler.plan(turnID: turnID, parsed: parsed)
+                    finalPlan = plan
+                    if !plan.segments.isEmpty {
+                        // Lesson 4: .speaking + isBargeInPaused BEFORE queueing speech!
+                        self.answerDeliveryGeneration &+= 1
+                        self.agentState = .speaking
+                        self.voiceCommandService.isBargeInPaused = true
+                        self.streamingPlan = plan
+                        self.hasStartedReadingEngineForTurn = false
+                        self.pendingFinishReadingAfterRouteCheck = true
+                        let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
+                            ? (lang == "vi" ? "AI đang phản hồi." : "AI is responding.")
+                            : nil
+                        self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn)
+                    } else {
+                        MetricsCollector.shared.abandonTurn()
+                    }
                 }
             }
 
@@ -1658,15 +2291,19 @@ final class VoiceAgentViewModel: ObservableObject {
             let displayJoined = finalPlan.segments.map(\.displayText).joined(separator: "\n")
             let spokenJoined = finalPlan.segments.map(\.speechText).joined(separator: " ")
             self.aiTranscript = displayJoined
-            if !spokenJoined.isEmpty && !parsed.endsConversation {
+            if !spokenJoined.isEmpty && !endsConversation {
                 self.lastSpokenAnswer = spokenJoined
             }
-            self.endSessionAfterSpeaking = parsed.endsConversation
+            self.endSessionAfterSpeaking = endsConversation
             self.recordAssistantReply(displayJoined, reading: finalPlan.record)
             self.activeTurnID = nil
-            self.streamingPlan = nil
+            // Keep `streamingPlan` alive until `startReadingWithRouteGuardian` finishes if route check is still in flight!
+            if !self.isVerifyingRouteForAnswer {
+                self.streamingPlan = nil
+            }
             self.activeReplyAssembler = nil
             self.didStartStreamingReading = false
+            self.deliveredEssaySegmentCount = 0
         }
 
         gemini.processingChangedCallback = { [weak self] (isProcessing: Bool) in
@@ -1674,12 +2311,19 @@ final class VoiceAgentViewModel: ObservableObject {
             if isProcessing {
                 self.agentState = .thinking
                 self.didStartStreamingReading = false
+                self.deliveredEssaySegmentCount = 0
+                self.hasStartedReadingEngineForTurn = false
+                self.pendingFinishReadingAfterRouteCheck = false
                 self.streamingPlan = nil
                 self.activeReplyAssembler = nil
             } else {
                 self.stopThinkingHeartbeat()
                 if self.didStartStreamingReading {
-                    self.readingEngine.finishAppending()
+                    if self.hasStartedReadingEngineForTurn && !self.isVerifyingRouteForAnswer {
+                        self.readingEngine.finishAppending()
+                    } else if self.isVerifyingRouteForAnswer {
+                        self.pendingFinishReadingAfterRouteCheck = true
+                    }
                     self.didStartStreamingReading = false
                 }
                 if self.agentState == .thinking
@@ -1694,6 +2338,7 @@ final class VoiceAgentViewModel: ObservableObject {
             return await self.captureForAgent()
         }
 
+        // Legacy v3 status callback (kept for fallback paths; deduplicated against v4 telemetry via coalesceKey).
         gemini.onStatusUpdate = { [weak self] status in
             guard let self else { return }
             guard self.isSessionActive || self.activeTurnID != nil else { return }
@@ -1708,16 +2353,16 @@ final class VoiceAgentViewModel: ObservableObject {
                 if shouldSpeakStart { self.didAnnounceUploadStart = true }
                 if shouldSpeakHalf { self.didAnnounceUploadHalfway = true }
                 self.announceStage(
-                    .uploadingPhoto(percent: pct, kilobytes: kilobytes),
+                    .uploadingProgress(percent: pct, kilobytes: kilobytes),
                     allowSpeech: shouldSpeakStart || shouldSpeakHalf
                 )
 
             case .waitingForModel(let model, let keyLabel):
-                let hasPhoto = self.currentTranscriptPhotoData != nil
+                let hasPhoto = self.currentTranscriptPhotoData != nil || !self.pendingCapturePages.isEmpty
                 let isFirstWait = !self.didAnnounceThinking
                 self.didAnnounceThinking = true
                 self.announceStage(
-                    .agentThinking(model: model, keyLabel: keyLabel, hasPhoto: hasPhoto, waitPulse: 0),
+                    .analyzingProblem(model: model, keyLabel: keyLabel, hasPhoto: hasPhoto),
                     allowSpeech: isFirstWait
                 )
                 self.startThinkingHeartbeat(model: model, keyLabel: keyLabel, hasPhoto: hasPhoto)
@@ -1729,61 +2374,163 @@ final class VoiceAgentViewModel: ObservableObject {
             case .streaming(let model):
                 self.stopThinkingHeartbeat()
                 if !self.didStartStreamingReading {
-                    // Screen shows "Agent đang phản hồi…" immediately; spoken lead-in plays cleanly inside ReadingEngine.
-                    self.announceStage(.agentResponding(model: model), allowSpeech: false)
+                    self.announceStage(.aiResponding(model: model), allowSpeech: false)
                 }
+            }
+        }
+
+        // v4.0 Continuous Spoken Pipeline Telemetry (§3E) — maps EVERY stage with coalesceKey + Dual-Lane protection!
+        gemini.onTelemetryEvent = { [weak self] event in
+            guard let self else { return }
+            guard self.isSessionActive || self.activeTurnID != nil else { return }
+            self.handleGeminiTelemetry(event)
+        }
+    }
+
+    private func handleGeminiTelemetry(_ event: GeminiTelemetryEvent) {
+        switch event {
+        case .preparingLosslessMedia(let pageCount, _):
+            announceStage(.photoReceived(pageIndex: pageCount, totalPages: pageCount), allowSpeech: false)
+
+        case .uploadStarted(let totalKB, let resumedFromKB):
+            if resumedFromKB > 0 {
+                let pct = Int((Double(resumedFromKB) / Double(max(1, totalKB)) * 100.0).rounded())
+                announceStage(.uploadInterruptedResuming(percent: pct))
+            } else {
+                didAnnounceUploadStart = true
+                announceStage(.uploadingProgress(percent: 5, kilobytes: totalKB))
+            }
+
+        case .uploadProgress(let percent, _, let totalKB, _):
+            let milestone = percent >= 75 ? 75 : (percent >= 50 ? 50 : (percent >= 25 ? 25 : percent))
+            announceStage(.uploadingProgress(percent: milestone, kilobytes: totalKB))
+
+        case .uploadInterruptedResuming(let percent, _):
+            announceStage(.uploadInterruptedResuming(percent: percent))
+
+        case .uploadCompleted(let totalKB, let fromCache):
+            if !fromCache {
+                announceStage(.uploadCompleted(kilobytes: totalKB))
+            }
+
+        case .handoverWaiting:
+            announceStage(.networkHandover)
+
+        case .waitingForModel(let model, let keyLabel):
+            let hasPhoto = currentTranscriptPhotoData != nil || !pendingCapturePages.isEmpty
+            let isFirstWait = !didAnnounceThinking
+            didAnnounceThinking = true
+            announceStage(.analyzingProblem(model: model, keyLabel: keyLabel, hasPhoto: hasPhoto), allowSpeech: isFirstWait)
+            startThinkingHeartbeat(model: model, keyLabel: keyLabel, hasPhoto: hasPhoto)
+
+        case .verifyingMath:
+            announceStage(.verifyingMath(model: gemini.lastUsedModel ?? GeminiLiveService.modelName))
+
+        case .reasoningHeartbeat(let elapsedSeconds):
+            announceStage(.thinkingHeartbeat(model: gemini.lastUsedModel ?? GeminiLiveService.modelName, elapsedSeconds: elapsedSeconds))
+
+        case .streamingStarted(let model):
+            stopThinkingHeartbeat()
+            announceStage(.aiResponding(model: model), allowSpeech: !didStartStreamingReading)
+
+        case .streamingProgress(_, let completedLines):
+            if completedLines > 0 && completedLines % 4 == 0 {
+                let label = SolverIntent.speaksVietnamese ? "dòng \(completedLines)" : "line \(completedLines)"
+                announceStage(.responseProgress(percent: nil, stepLabel: label), allowSpeech: !readingEngine.isActive)
+            }
+
+        case .resumingStream:
+            announceStage(.retryingAttempt(attempt: 1, reason: "Đang nối tiếp phần lời giải còn lại"))
+
+        case .keyFailoverRehydrating(_, _):
+            let total = max(1, GeminiLiveService.parseKeys(settingsManager.settings.geminiAPIKey).count)
+            announceStage(.switchingKey(keyIndex: min(2, total), totalKeys: total))
+
+        case .modelFallback(_, let toModel, _):
+            announceStage(.switchingModel(model: toModel))
+
+        case .streamingCompleted:
+            announceStage(.responseCompleted, allowSpeech: !readingEngine.isActive)
+
+        case .captivePortalDetected:
+            stopThinkingHeartbeat()
+            announceStage(.captivePortalBlocked, autoClearAfter: 10.0)
+
+        case .queuedOffline:
+            stopThinkingHeartbeat()
+            announceStage(.queuedOffline, autoClearAfter: 8.0)
+
+        case .failed(let detail, let message):
+            stopThinkingHeartbeat()
+            if detail == .captivePortal {
+                announceStage(.captivePortalBlocked, autoClearAfter: 10.0)
+            } else {
+                announceStage(.terminalError(title: "Phản hồi lỗi từ AI", detail: message, spoken: nil), autoClearAfter: 10.0)
             }
         }
     }
 
-    /// Runs `AudioRouteGuardian` right before speaking the answer (after upload + Gemini wait!),
-    /// restoring glasses Bluetooth output if it drifted after capture, or holding in `pendingUndeliveredPlan`
-    /// if `glassesOnlyPlayback` is enabled and glasses audio is unavailable.
+    /// Runs live `AVAudioSession` + Bluetooth route verification BEFORE EVERY spoken answer (§3D / `C-01`).
+    /// Never takes an unverified cache fast-path, and never drops segments arriving mid-check.
     private func startReadingWithRouteGuardian(plan: ReadingPlan, leadIn: String?) {
         let generation = answerDeliveryGeneration
+        let epoch = turnEpoch
         isVerifyingRouteForAnswer = true
+        hasStartedReadingEngineForTurn = false
         pendingUndeliveredPlan = nil
-
-        // Fast path: Bluetooth glasses audio is ALREADY confirmed active right now — start synchronously!
-        if AudioSessionManager.shared.currentDeliveryTarget.isBluetooth || !expectsBluetoothGlassesAudio {
-            isVerifyingRouteForAnswer = false
-            readingEngine.start(plan: plan, leadIn: leadIn)
-            return
+        if streamingPlan == nil {
+            streamingPlan = plan
         }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             let verification = await self.prepareAudioForOutput(isStatusCue: false)
-            self.isVerifyingRouteForAnswer = false
-            guard generation == self.answerDeliveryGeneration else { return }
+            guard generation == self.answerDeliveryGeneration, epoch == self.turnEpoch else {
+                self.isVerifyingRouteForAnswer = false
+                return
+            }
 
-            // Grab the latest segments that may have streamed in during the brief route check.
-            let latestPlan = self.streamingPlan ?? self.activePlan ?? plan
+            // Grab the latest plan including every segment streamed during the route check.
+            var latestPlan = self.streamingPlan ?? self.activePlan ?? plan
+            if self.pendingFinishReadingAfterRouteCheck {
+                latestPlan.isComplete = true
+            }
+            self.isVerifyingRouteForAnswer = false
 
             if self.shouldBlockPhoneLeak(for: verification) {
                 AppLog.warning(.audio, "Glasses audio unavailable after retries — buffering answer in pendingUndeliveredPlan (glassesOnlyPlayback=true)")
                 self.pendingUndeliveredPlan = latestPlan
+                self.streamingPlan = nil
+                self.pendingFinishReadingAfterRouteCheck = false
                 self.agentState = .idle
                 self.voiceCommandService.isBargeInPaused = false
                 HapticFeedback.warning()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { HapticFeedback.warning() }
+                SoundService.shared.playWarningHapticPulse(count: 2)
                 self.announceStage(.deliveryPendingGlasses, allowSpeech: false)
                 return
             }
 
+            self.hasStartedReadingEngineForTurn = true
             self.readingEngine.start(plan: latestPlan, leadIn: leadIn)
+            if self.pendingFinishReadingAfterRouteCheck {
+                self.pendingFinishReadingAfterRouteCheck = false
+                if !latestPlan.isComplete {
+                    self.readingEngine.finishAppending(answerType: latestPlan.answerType)
+                }
+                if !self.didStartStreamingReading {
+                    self.streamingPlan = nil
+                }
+            }
         }
     }
 
+    /// Anti-English-Lock (§1.1): strips `$...$` & LaTeX commands before detecting language!
     private func detectReplyLanguage(sections: [AnswerSection], fallbackQuestion: String) -> String {
-        let joined = sections.map(\.text).joined(separator: " ")
-        if !TTSService.isLanguageNeutral(joined) {
-            return TTSService.containsVietnamese(joined) ? "vi" : "en"
-        }
-        if !fallbackQuestion.isEmpty && !TTSService.isLanguageNeutral(fallbackQuestion) {
-            return TTSService.containsVietnamese(fallbackQuestion) ? "vi" : "en"
-        }
-        return SolverIntent.speaksVietnamese ? "vi" : "en"
+        AnswerFormat.detectLanguage(
+            sections: sections,
+            fallbackQuestion: fallbackQuestion,
+            defaultVietnamese: SolverIntent.speaksVietnamese
+        )
     }
 
     private func startWakeWordListening() {
@@ -1845,9 +2592,11 @@ final class VoiceAgentViewModel: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        advanceTurnEpoch()
         stopThinkingHeartbeat()
         readingEngine.stop()
         ttsService.stop()
+        releaseReadingLease()
         pendingUndeliveredPlan = nil
         if voiceCommandService.isListening && (voiceCommandService.state == .conversationMode || voiceCommandService.state == .listening) {
             voiceCommandService.enterProcessingState()
@@ -1862,9 +2611,14 @@ final class VoiceAgentViewModel: ObservableObject {
         historyAwaitingReply = true
         resetTurnSpokenMilestones()
         ensureSessionKeepAliveIfEnabled()
-        announceStage(.agentThinking(model: GeminiLiveService.modelName, keyLabel: "key 1", hasPhoto: activePhotoContext?.isFresh == true, waitPulse: 0), allowSpeech: false)
+        let hasPhoto = activePhotoContext?.isFresh == true || !pendingCapturePages.isEmpty
+        announceStage(.analyzingProblem(model: GeminiLiveService.modelName, keyLabel: "key 1", hasPhoto: hasPhoto), allowSpeech: false)
 
-        MetricsCollector.shared.markCommit(backend: "gemini", model: GeminiLiveService.modelName, ttsEngine: "apple")
+        MetricsCollector.shared.markCommit(
+            backend: "gemini",
+            model: gemini.lastUsedModel ?? GeminiLiveService.modelName,
+            ttsEngine: "apple"
+        )
 
         Task { @MainActor in
             _ = await prepareAudioForOutput(isStatusCue: false)
@@ -1881,17 +2635,84 @@ final class VoiceAgentViewModel: ObservableObject {
         if voiceCommandService.isListening && (voiceCommandService.state == .conversationMode || voiceCommandService.state == .listening) {
             voiceCommandService.enterProcessingState()
         }
-        Task { @MainActor in
-            _ = await prepareAudioForOutput(isStatusCue: false)
-            self.readingEngine.start(plan: plan)
-        }
+        startReadingWithRouteGuardian(plan: plan, leadIn: nil)
     }
 
     func detachPhoto() {
         activePhotoContext = nil
         currentTranscriptPhotoData = nil
+        pendingCapturePages.removeAll()
+        pendingBundleID = UUID()
         HapticFeedback.light()
-        AppLog.info(.photo, "Photo detached by user")
+        AppLog.info(.photo, "Photo(s) detached by user")
+    }
+
+    /// Captures an additional full-quality page (`1...4`) into `pendingCapturePages` for multi-page essays.
+    func captureNextPage() async {
+        guard pendingCapturePages.count < CaptureBundle.maxPages else {
+            let msg = SolverIntent.speaksVietnamese
+                ? "Đã đạt tối đa \(CaptureBundle.maxPages) trang cho một lượt giải."
+                : "Maximum \(CaptureBundle.maxPages) pages reached for one capture bundle."
+            flashStatusMessage(msg)
+            enqueueNonPreemptingStatusCue(msg, coalesceKey: "capture")
+            return
+        }
+        Task { await gemini.prewarmConnection() }
+        HapticFeedback.light()
+        let nextIndex = pendingCapturePages.count + 1
+        let captureRequestedAt = Date()
+        announceStage(.capturingPhoto(highResolution: settingsManager.settings.fullResolutionPhotos))
+
+        guard let data = await acquireGlassesPhoto(freshSince: captureRequestedAt) else {
+            HapticFeedback.error()
+            announceStage(.failed(title: "Chưa nhận được ảnh trang \(nextIndex)", detail: "Kiểm tra kết nối kính và thử chụp lại", spoken: SolverIntent.photoFailedMessage), autoClearAfter: 5.0)
+            return
+        }
+
+        let sourceTag = glassesManager.lastPhotoSource ?? "glasses"
+        if let page = await prepareLosslessPage(data, sourceTag: sourceTag, pageIndex: nextIndex) {
+            pendingCapturePages.append(page)
+            activePhotoContext = CapturedPhotoContext(data: data, source: sourceTag)
+            currentTranscriptPhotoData = data
+            HapticFeedback.success()
+            announceStage(.photoReceived(pageIndex: pendingCapturePages.count, totalPages: pendingCapturePages.count), autoClearAfter: 4.0)
+        }
+    }
+
+    /// Submits all queued `pendingCapturePages` (`1...4` pages) as one lossless `CaptureBundle`.
+    func solvePendingCaptureBundle() {
+        guard !pendingCapturePages.isEmpty else { return }
+        sendTypedCommand(SolverIntent.solvePhotoQuestion)
+    }
+
+    private func photoSourceEnum(from sourceTag: String) -> PhotoSource {
+        let lower = sourceTag.lowercased()
+        if lower.contains("12mp") || lower.contains("camera") || lower.contains("full") {
+            return .cameraPhoto12MP
+        }
+        if lower.contains("roll") || lower.contains("album") {
+            return .metaAlbum
+        }
+        return .streamStill1440p
+    }
+
+    private func prepareLosslessPage(_ rawData: Data, sourceTag: String, pageIndex: Int) async -> PreparedPage? {
+        do {
+            let page = try await ImagePrepActor.shared.prepareCapturedFrame(
+                rawData,
+                source: photoSourceEnum(from: sourceTag),
+                pageIndex: pageIndex,
+                bundleID: pendingBundleID,
+                allowLosslessMarginCrop: settingsManager.settings.allowLosslessMarginCrop
+            )
+            if let warn = page.quality.warningMessageVietnamese, !warn.isEmpty {
+                announceStage(.photoQualityWarning(reason: warn, spoken: warn), autoClearAfter: 4.5)
+            }
+            return page
+        } catch {
+            AppLog.warning(.photo, "ImagePrepActor failed (\(error.localizedDescription)) — falling back to lossless raw bytes")
+            return nil
+        }
     }
 
     private func sendCommand(_ command: String, allowRepeat: Bool = false) async {
@@ -1911,16 +2732,40 @@ final class VoiceAgentViewModel: ObservableObject {
         lastProcessedAt = now
         agentState = .thinking
 
+        let epoch = turnEpoch
+        let turnLease = backgroundKeepAlive.acquireLease(reason: .activeTurn)
+        defer {
+            backgroundKeepAlive.releaseLease(id: turnLease.id)
+        }
+
         if !ConversationManager.shared.isCurrentConversationFresh {
             gemini.clearConversationHistory()
         }
 
         var photo: Data?
-        if let context = activePhotoContext, context.isFresh {
+        var bundleToSend: CaptureBundle? = nil
+
+        if !pendingCapturePages.isEmpty {
+            let pages = pendingCapturePages
+            let bundleID = pendingBundleID
+            pendingCapturePages.removeAll()
+            pendingBundleID = UUID()
+            bundleToSend = await ImagePrepActor.shared.makeBundle(pages: pages, bundleID: bundleID, epoch: epoch)
+            if let first = pages.first {
+                photo = activePhotoContext?.data ?? (try? Data(contentsOf: first.binaryFileURL))
+            }
+            AppLog.info(.photo, "Prepared multi-page CaptureBundle (\(pages.count) page(s), \(max(1, (bundleToSend?.totalByteCount ?? 0) / 1024)) KB lossless)")
+        } else if let context = activePhotoContext, context.isFresh {
             activePhotoContext?.useCount += 1
             photo = context.data
-            AppLog.info(.photo, "Fusing photo context (\(context.data.count) bytes, use #\(context.useCount + 1))")
+            if let prepared = await prepareLosslessPage(context.data, sourceTag: context.source, pageIndex: 1) {
+                bundleToSend = await ImagePrepActor.shared.makeBundle(pages: [prepared], bundleID: pendingBundleID, epoch: epoch)
+                pendingBundleID = UUID()
+            }
+            AppLog.info(.photo, "Fusing zero-loss photo context (\(context.data.count) bytes, use #\(context.useCount))")
         }
+
+        guard epoch == turnEpoch else { return }
 
         currentTranscriptPhotoData = photo
         ConversationManager.shared.addUserMessage(command, photoData: photo)
@@ -1928,9 +2773,24 @@ final class VoiceAgentViewModel: ObservableObject {
         didAnnounceUploadHalfway = false
         didAnnounceThinking = false
 
+        let conversationID = ConversationManager.shared.currentConversation?.id ?? UUID()
+        let complexity: MathComplexityHint = settingsManager.settings.usageMode == .study ? .standardEssay : .auto
+
         do {
-            try await gemini.sendRESTMessage(command, imageData: photo)
+            if let bundleToSend {
+                try await gemini.sendBundleTurn(
+                    prompt: command,
+                    bundle: bundleToSend,
+                    audio: nil,
+                    complexity: complexity,
+                    epoch: epoch,
+                    conversationID: conversationID
+                )
+            } else {
+                try await gemini.sendRESTMessage(command, imageData: photo)
+            }
         } catch {
+            guard epoch == turnEpoch else { return }
             handleSendFailure(error, command: command)
         }
     }
@@ -1943,10 +2803,11 @@ final class VoiceAgentViewModel: ObservableObject {
             return
         }
         let failureKind = gemini.lastFailureKind
-        AppLog.error(.gemini, "Send failed [kind=\(String(describing: failureKind))]: \(error.localizedDescription)")
+        let failureDetail = gemini.lastFailureDetail
+        AppLog.error(.gemini, "Send failed [kind=\(String(describing: failureKind)), detail=\(String(describing: failureDetail))]: \(error.localizedDescription)")
         MetricsCollector.shared.abandonTurn()
 
-        let spokenError = SolverIntent.failureMessage(for: command, error: error, kind: failureKind)
+        let spokenError = SolverIntent.failureMessage(for: command, error: error, kind: failureKind, detail: failureDetail)
         if historyAwaitingReply {
             ConversationManager.shared.addAssistantMessage("⚠️ \(spokenError)", reading: nil)
             historyAwaitingReply = false
@@ -1954,16 +2815,20 @@ final class VoiceAgentViewModel: ObservableObject {
         errorMessage = spokenError
         aiTranscript = spokenError
         let cardTitle: String
-        switch failureKind {
-        case .offline: cardTitle = "Mất kết nối mạng Internet"
-        case .badAPIKey: cardTitle = "Lỗi API key Google Gemini"
-        case .rateLimited: cardTitle = "Hết hạn mức API (HTTP 429)"
-        case .serverOverloaded: cardTitle = "Máy chủ Google quá tải (HTTP 503)"
-        case .modelUnavailable: cardTitle = "Model không khả dụng (HTTP 404)"
-        case .blockedOrInvalid: cardTitle = "Gemini từ chối yêu cầu"
-        case .network, .none: cardTitle = "Lỗi kết nối mạng tới Gemini"
+        if failureDetail == .captivePortal {
+            cardTitle = "Wi-Fi bị chặn Captive Portal"
+        } else {
+            switch failureKind {
+            case .offline: cardTitle = "Mất kết nối mạng (đã lưu hàng đợi)"
+            case .badAPIKey: cardTitle = "Lỗi API key Google Gemini"
+            case .rateLimited: cardTitle = "Hết hạn mức API (HTTP 429)"
+            case .serverOverloaded: cardTitle = "Máy chủ Google quá tải (HTTP 503)"
+            case .modelUnavailable: cardTitle = "Model không khả dụng (HTTP 404)"
+            case .blockedOrInvalid: cardTitle = "Gemini từ chối yêu cầu"
+            case .network, .none: cardTitle = "Lỗi kết nối mạng tới Gemini"
+            }
         }
-        announceStage(.failed(title: cardTitle, detail: error.localizedDescription, spoken: spokenError), autoClearAfter: 10.0, allowSpeech: false)
+        announceStage(.terminalError(title: cardTitle, detail: error.localizedDescription, spoken: spokenError), autoClearAfter: 10.0, allowSpeech: false)
 
         let shouldSpeak = (isSessionActive || activeTurnID != nil) && !ttsService.isAnswerLaneActive
         activeTurnID = nil
@@ -2041,24 +2906,31 @@ final class VoiceAgentViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Photo capture (simplified T7.5 + T7.7 post-capture route restoration)
+    // MARK: - Photo capture (Zero-Quality-Loss + TLS Pre-Warm + Post-capture route restoration)
 
     private func acquireGlassesPhoto(freshSince: Date? = nil) async -> Data? {
+        // Pre-warm TLS 1.3 / HTTP/3 QUIC while glasses transfer bytes over Bluetooth!
+        Task { await gemini.prewarmConnection() }
+
         defer {
             AppLog.info(.audio, "Post-capture route: \(AudioSessionManager.shared.currentRouteDescription), otherAudio=\(AudioSessionManager.shared.isOtherAudioPlaying)")
             currentOutputLabel = AudioSessionManager.shared.outputLabel
+            AudioRouteObserver.shared.refresh()
             if isSessionActive || voiceCommandService.isListening {
                 configureAudioForGlasses(forceRestart: false)
             }
         }
 
         if isRecording {
-            return await glassesManager.capturePhotoFromActiveStream(timeout: 8.0)
+            if let raw = await glassesManager.capturePhotoFromActiveStream(timeout: 8.0) {
+                return PhotoPayload.losslessUploadData(from: raw)
+            }
+            return nil
         }
         if glassesManager.isRegistered,
            let direct = await glassesManager.captureFullResolutionPhoto(
                fullResolution: settingsManager.settings.fullResolutionPhotos) {
-            return direct
+            return PhotoPayload.losslessUploadData(from: direct)
         }
         if let freshSince {
             let minDate = freshSince.addingTimeInterval(-3.0)
@@ -2091,7 +2963,7 @@ final class VoiceAgentViewModel: ObservableObject {
             currentTranscriptPhotoData = data
             ConversationManager.shared.attachPhotoToLatestUserMessage(data)
             HapticFeedback.success()
-            AppLog.info(.photo, "Agent capture: got photo (\(data.count) bytes, source=\(source))")
+            AppLog.info(.photo, "Agent capture: got lossless photo (\(data.count) bytes, source=\(source))")
         } else {
             HapticFeedback.error()
             announceStage(.failed(title: "Không lấy được ảnh từ kính", detail: "Hãy bấm nút chụp trên kính rồi thử lại", spoken: SolverIntent.photoFailedMessage), autoClearAfter: 5.0, allowSpeech: false)
@@ -2107,6 +2979,8 @@ final class VoiceAgentViewModel: ObservableObject {
         errorMessage = nil
         activePhotoContext = nil
         currentTranscriptPhotoData = nil
+        pendingCapturePages.removeAll()
+        pendingBundleID = UUID()
         announceStage(.capturingPhoto(highResolution: settingsManager.settings.fullResolutionPhotos))
         let data = await acquireGlassesPhoto(freshSince: captureRequestedAt)
 
@@ -2114,13 +2988,12 @@ final class VoiceAgentViewModel: ObservableObject {
             let source = glassesManager.lastPhotoSource ?? "camera-roll"
             activePhotoContext = CapturedPhotoContext(data: data, source: source)
             currentTranscriptPhotoData = data
+            if let page = await prepareLosslessPage(data, sourceTag: source, pageIndex: 1) {
+                pendingCapturePages = [page]
+            }
             HapticFeedback.success()
-            announceStage(.notice(
-                title: "Đã nhận ảnh từ kính",
-                detail: "Nguồn: \(source) · \(max(1, data.count / 1024)) KB",
-                spoken: SolverIntent.speaksVietnamese ? "Đã chụp ảnh xong." : "Photo captured."
-            ), autoClearAfter: 3.0)
-            AppLog.info(.photo, "Manual photo context cached (\(data.count) bytes, source=\(source))")
+            announceStage(.photoReceived(pageIndex: 1, totalPages: 1), autoClearAfter: 3.5)
+            AppLog.info(.photo, "Manual lossless photo context cached (\(data.count) bytes, source=\(source))")
         } else {
             HapticFeedback.error()
             let message = SolverIntent.photoFailedMessage
@@ -2133,16 +3006,17 @@ final class VoiceAgentViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Glasses callbacks
+    // MARK: - Glasses callbacks (Mode-Aware Router + Swipe + Health §3C)
 
     private func setupGlassesCallbacks() {
         glassesManager.onPhotoCaptured = { [weak self] data in
             Task { @MainActor in
                 guard let self else { return }
+                let lossless = PhotoPayload.losslessUploadData(from: data)
                 let source = self.glassesManager.lastPhotoSource ?? "stream-still"
-                self.activePhotoContext = CapturedPhotoContext(data: data, source: source)
-                self.currentTranscriptPhotoData = data
-                AppLog.info(.photo, "Active photo context cached (\(data.count) bytes)")
+                self.activePhotoContext = CapturedPhotoContext(data: lossless, source: source)
+                self.currentTranscriptPhotoData = lossless
+                AppLog.info(.photo, "Active lossless photo context cached (\(lossless.count) bytes)")
             }
         }
         glassesManager.onPhotoProgress = { [weak self] received, total in
@@ -2152,10 +3026,17 @@ final class VoiceAgentViewModel: ObservableObject {
             let pct = total > 0 ? Int(min(100, max(0, (Double(received) / Double(total) * 100.0).rounded()))) : 0
             let shouldSpeakHalf = pct >= 45 && pct < 95 && !self.didAnnouncePhotoTransferHalfway
             if shouldSpeakHalf { self.didAnnouncePhotoTransferHalfway = true }
-            self.announceStage(
-                .transferringPhoto(percent: pct, receivedKB: receivedKB, totalKB: totalKB),
-                allowSpeech: shouldSpeakHalf
-            )
+            if self.settingsManager.settings.fullResolutionPhotos {
+                self.announceStage(
+                    .transferringHighResPhoto(percent: pct, receivedKB: receivedKB, totalKB: totalKB),
+                    allowSpeech: pct <= 20 || shouldSpeakHalf
+                )
+            } else {
+                self.announceStage(
+                    .transferringPhoto(percent: pct, receivedKB: receivedKB, totalKB: totalKB),
+                    allowSpeech: shouldSpeakHalf
+                )
+            }
         }
         glassesManager.onReconnecting = { [weak self] attempt in
             self?.announceStage(.reconnectingGlasses(attempt: attempt), autoClearAfter: 5.0)
@@ -2166,13 +3047,17 @@ final class VoiceAgentViewModel: ObservableObject {
         RecentPhotoScanner.shared.onPhotoArrived = { [weak self] data in
             Task { @MainActor in
                 guard let self, !self.isCapturingFromButton else { return }
-                self.activePhotoContext = CapturedPhotoContext(data: data, source: "camera-roll")
-                self.currentTranscriptPhotoData = data
-                AppLog.info(.photo, "RecentPhotoScanner synced Meta album photo (\(data.count) bytes)")
+                let lossless = PhotoPayload.losslessUploadData(from: data)
+                self.activePhotoContext = CapturedPhotoContext(data: lossless, source: "camera-roll")
+                self.currentTranscriptPhotoData = lossless
+                AppLog.info(.photo, "RecentPhotoScanner synced lossless Meta album photo (\(lossless.count) bytes)")
             }
         }
         glassesManager.onCaptureButton = { [weak self] press in
             self?.handleCaptureButton(press)
+        }
+        glassesManager.onTouchSwipe = { [weak self] direction in
+            self?.handleTouchSwipe(direction)
         }
     }
 
@@ -2181,21 +3066,78 @@ final class VoiceAgentViewModel: ObservableObject {
         Task { await glassesManager.applySettings(settings) }
     }
 
-    // MARK: - Capture & Action button
+    // MARK: - Mode-Aware Glasses Button & Touchpad Routing (§3C)
 
     private func handleCaptureButton(_ press: GlassesButtonPress) {
         let settings = settingsManager.settings
-        let action = GlassesWorkflowPolicy.action(for: press, settings: settings)
-        AppLog.info(.glasses, "Button \(press.rawValue) [mode=\(settings.usageMode.rawValue)] -> \(action.rawValue)")
+        let context = readingEngine.interactionContext
+        let resolved = glassesRouter.route(press: press, context: context, settings: settings)
+        AppLog.info(.glasses, "Button \(press.rawValue) [ctx=\(context.rawValue), mode=\(settings.usageMode.rawValue)] -> \(String(describing: resolved))")
+        executeResolvedGlassesAction(resolved)
+    }
+
+    private func handleTouchSwipe(_ direction: GlassesSwipeDirection) {
+        let context = readingEngine.interactionContext
+        let resolved = glassesRouter.routeSwipe(direction, context: context)
+        guard resolved != .none else { return }
+        AppLog.info(.glasses, "Touch swipe \(direction.rawValue) [ctx=\(context.rawValue)] -> \(String(describing: resolved))")
+        executeResolvedGlassesAction(resolved)
+    }
+
+    private func executeResolvedGlassesAction(_ action: ResolvedGlassesAction) {
         switch action {
         case .captureAndSolve:
             Task { await performButtonCapture(action: .captureAndSolve) }
         case .captureAndListen:
             Task { await performButtonCapture(action: .captureAndListen) }
-        case .capture:
+        case .captureOnly:
             Task { await performButtonCapture(action: .capture) }
-        case .repeatAnswer:
+        case .forceReplayLastAnswer:
             repeatLastAnswer()
+        case .runConnectionHealthCheck:
+            runConnectionHealthCheck()
+        case .togglePauseResume:
+            HapticFeedback.light()
+            if readingEngine.state == .reading {
+                readingEngine.pause()
+                voiceCommandService.isBargeInPaused = false
+                agentState = .idle
+                let total = readingEngine.plan?.segments.count ?? 0
+                let current = min(readingEngine.currentSegmentIndex + 1, max(1, total))
+                announceStage(.pausedReading(currentSegment: current, totalSegments: total), allowSpeech: false)
+            } else {
+                readingEngine.resume()
+            }
+        case .dictationNext:
+            HapticFeedback.light()
+            readingEngine.resume()
+        case .replayCurrent:
+            HapticFeedback.light()
+            readingEngine.repeatCurrent()
+        case .replaySlowExplicit:
+            HapticFeedback.medium()
+            flashStatusMessage("Đọc chậm 0,7× & rõ ngoặc", duration: 2.0)
+            readingEngine.repeatSlowExplicit(rateMultiplier: 0.70)
+        case .startVoiceCommandPTT(let seconds):
+            HapticFeedback.medium()
+            let wasReading = readingEngine.state == .reading
+            if wasReading {
+                readingEngine.pause()
+            }
+            voiceCommandService.isBargeInPaused = false
+            announceStage(.listeningFollowUp, autoClearAfter: seconds, allowSpeech: false)
+            voiceCommandService.startPTTWindow(seconds: seconds) { [weak self] in
+                guard let self else { return }
+                if case .listeningFollowUp? = self.liveActivity?.stage {
+                    self.setLiveActivity(nil)
+                }
+            }
+        case .nextStep:
+            HapticFeedback.light()
+            readingEngine.next()
+        case .previousStep:
+            HapticFeedback.light()
+            readingEngine.previous()
         case .none:
             break
         }
@@ -2216,23 +3158,37 @@ final class VoiceAgentViewModel: ObservableObject {
             return
         }
 
+        let epoch = advanceTurnEpoch()
         let captureRequestedAt = Date()
         beginBackgroundWork(name: "OpenVision.Button.\(action.rawValue)")
+        let captureLease = backgroundKeepAlive.acquireLease(reason: .activeTurn)
         isCapturingFromButton = true
         isRepeatingViaGlasses = false
-        defer { isCapturingFromButton = false }
+        var handoffBackgroundWorkToTurn = false
+        defer {
+            isCapturingFromButton = false
+            backgroundKeepAlive.releaseLease(id: captureLease.id)
+            if !handoffBackgroundWorkToTurn {
+                endBackgroundWork()
+            }
+        }
         HapticFeedback.light()
 
         errorMessage = nil
         activePhotoContext = nil
         currentTranscriptPhotoData = nil
         pendingUndeliveredPlan = nil
+        if action != .capture {
+            pendingCapturePages.removeAll()
+            pendingBundleID = UUID()
+        }
 
         if action == .captureAndSolve || action == .captureAndListen {
             stopThinkingHeartbeat()
             if ttsService.isSpeaking || readingEngine.isActive {
                 readingEngine.stop()
                 ttsService.stop()
+                releaseReadingLease()
             }
             if action == .captureAndSolve, voiceCommandService.isListening {
                 voiceCommandService.enterProcessingState()
@@ -2243,6 +3199,7 @@ final class VoiceAgentViewModel: ObservableObject {
         resetTurnSpokenMilestones()
         announceStage(.capturingPhoto(highResolution: settingsManager.settings.fullResolutionPhotos))
         let data = await acquireGlassesPhoto(freshSince: captureRequestedAt)
+        guard epoch == turnEpoch else { return }
 
         guard let data else {
             HapticFeedback.error()
@@ -2250,18 +3207,26 @@ final class VoiceAgentViewModel: ObservableObject {
             announceStage(.failed(title: "Chưa nhận được ảnh từ kính", detail: "Kiểm tra kết nối kính và bấm nút chụp lại", spoken: SolverIntent.photoFailedMessage), autoClearAfter: 6.0, allowSpeech: false)
             let verification = await prepareAudioForOutput(isStatusCue: false)
             if !shouldBlockPhoneLeak(for: verification) { speakNotice(SolverIntent.photoFailedMessage) }
-            endBackgroundWork()
             return
         }
 
         let source = glassesManager.lastPhotoSource ?? "glasses"
         activePhotoContext = CapturedPhotoContext(data: data, source: source)
         currentTranscriptPhotoData = data
+        let pageIdx = max(1, pendingCapturePages.count + 1)
+        if let prepared = await prepareLosslessPage(data, sourceTag: source, pageIndex: pageIdx) {
+            if pendingCapturePages.count < CaptureBundle.maxPages {
+                pendingCapturePages.append(prepared)
+            }
+        }
+        guard epoch == turnEpoch else { return }
+
         HapticFeedback.success()
-        AppLog.info(.photo, "Button photo ready (\(data.count) bytes, source=\(source), action=\(action.rawValue))")
+        AppLog.info(.photo, "Button lossless photo ready (\(data.count) bytes, source=\(source), action=\(action.rawValue))")
 
         switch action {
         case .captureAndSolve:
+            announceStage(.photoReceived(pageIndex: max(1, pendingCapturePages.count), totalPages: max(1, pendingCapturePages.count)))
             let question = SolverIntent.solvePhotoQuestion
             errorMessage = nil
             userTranscript = question
@@ -2270,44 +3235,43 @@ final class VoiceAgentViewModel: ObservableObject {
             activeTurnID = UUID()
             activeTurnCommand = question
             historyAwaitingReply = true
-            MetricsCollector.shared.markCommit(backend: "gemini", model: GeminiLiveService.modelName, ttsEngine: "apple")
-
-            // Note: upload start cue is emitted by GeminiLiveService `.uploading` so the wearer hears
-            // "Đã chụp xong, đang gửi ảnh lên AI." exactly once without duplicate status cues!
+            MetricsCollector.shared.markCommit(
+                backend: "gemini",
+                model: gemini.lastUsedModel ?? GeminiLiveService.modelName,
+                ttsEngine: "apple"
+            )
+            handoffBackgroundWorkToTurn = true
             await sendCommand(question, allowRepeat: true)
 
         case .captureAndListen:
             errorMessage = nil
             announceStage(.listeningFollowUp, allowSpeech: false)
             await speakStatusCueAndWait(
-                SolverIntent.speaksVietnamese ? "Đã chụp ảnh xong, mời bạn nói lệnh." : "Photo captured, go ahead."
+                SolverIntent.speaksVietnamese ? "Đã nhận ảnh, mời bạn nói lệnh." : "Photo received, go ahead.",
+                coalesceKey: "capture"
             )
             await configureAudioForGlassesAsync()
             if settingsManager.settings.playActivationSound {
                 soundService.playWakeWordSound()
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
+            handoffBackgroundWorkToTurn = true
             await startSessionAsync()
 
         case .capture:
-            announceStage(.notice(
-                title: "Đã lưu ảnh vào bộ nhớ tạm",
-                detail: "Nguồn: \(source) · \(max(1, data.count / 1024)) KB",
-                spoken: SolverIntent.speaksVietnamese ? "Đã chụp ảnh xong." : "Photo captured."
-            ), autoClearAfter: 3.0)
-            endBackgroundWork()
+            announceStage(.photoReceived(pageIndex: max(1, pendingCapturePages.count), totalPages: max(1, pendingCapturePages.count)), autoClearAfter: 3.5)
 
         case .repeatAnswer, .none:
-            endBackgroundWork()
+            break
         }
     }
 
     private func repeatLastAnswer() {
-        AppLog.info(.reading, "Double-press repeat requested (isProcessing=\(gemini.isProcessing), hasPending=\(pendingUndeliveredPlan != nil), hasPlan=\(readingEngine.plan != nil))")
+        AppLog.info(.reading, "Double-press rescue repeat requested (isProcessing=\(gemini.isProcessing), hasPending=\(pendingUndeliveredPlan != nil), hasPlan=\(readingEngine.plan != nil))")
 
         if gemini.isProcessing || activeTurnID != nil {
-            flashStatusMessage("Agent đang giải bài, bạn đợi thêm chút…", duration: 2.5)
-            enqueueNonPreemptingStatusCue(SolverIntent.stillWaitingForResponseMessage)
+            flashStatusMessage("AI đang giải bài, bạn đợi thêm chút…", duration: 2.5)
+            enqueueNonPreemptingStatusCue(SolverIntent.stillWaitingForResponseMessage, coalesceKey: "thinking")
             return
         }
         if voiceCommandService.isListening && (voiceCommandService.state == .conversationMode || voiceCommandService.state == .listening) {
@@ -2326,13 +3290,26 @@ final class VoiceAgentViewModel: ObservableObject {
             return
         }
 
-        if let plan = readingEngine.plan {
+        // Priority 2: force-verify live audio route & repeat active plan from beginning (§3D Rescue #4).
+        if readingEngine.plan != nil {
             beginBackgroundWork(name: "OpenVision.RepeatAnswer")
             isRepeatingViaGlasses = true
-            let leadIn = settingsManager.settings.resolvedStatusCueMode != .off
-                ? (SolverIntent.speaksVietnamese ? "Đọc lại câu trả lời trước." : "Repeating the previous answer.")
-                : nil
-            startReadingWithRouteGuardian(plan: plan, leadIn: leadIn)
+            let epoch = turnEpoch
+            Task { @MainActor [weak self] in
+                guard let self, self.turnEpoch == epoch else { return }
+                let verification = await self.prepareAudioForOutput(isStatusCue: false)
+                guard self.turnEpoch == epoch else { return }
+                if self.shouldBlockPhoneLeak(for: verification) {
+                    if let plan = self.readingEngine.plan {
+                        self.pendingUndeliveredPlan = plan
+                    }
+                    HapticFeedback.warning()
+                    self.announceStage(.deliveryPendingGlasses, allowSpeech: false)
+                    self.endBackgroundWork()
+                    return
+                }
+                self.readingEngine.repeatLastAnswerFromBeginning()
+            }
             return
         }
 
@@ -2344,6 +3321,8 @@ final class VoiceAgentViewModel: ObservableObject {
                 let verification = await self.prepareAudioForOutput(isStatusCue: false)
                 if !self.shouldBlockPhoneLeak(for: verification) {
                     self.speakNotice(self.lastSpokenAnswer)
+                } else {
+                    self.endBackgroundWork()
                 }
             }
         } else {
@@ -2381,7 +3360,7 @@ final class VoiceAgentViewModel: ObservableObject {
     }
 }
 
-// MARK: - Text chunking (pure, unit-testable — respects `$...$` math spans, T3.3)
+// MARK: - Text chunking (pure, unit-testable — respects `$...$` and `$$...$$` math spans, T3.3)
 
 enum TextChunking {
     static func lastSentenceBoundary(in s: String) -> String.Index? {
@@ -2391,9 +3370,12 @@ enum TextChunking {
         var i = s.startIndex
         while i < s.endIndex {
             let c = s[i]
-            let next = s.index(after: i)
+            var next = s.index(after: i)
             if c == "$" && (i == s.startIndex || s[s.index(before: i)] != "\\") {
                 inMath.toggle()
+                if next < s.endIndex && s[next] == "$" {
+                    next = s.index(after: next)
+                }
             } else if !inMath {
                 if c == "\n" {
                     boundary = next
@@ -2416,9 +3398,13 @@ enum TextChunking {
         while i < s.endIndex {
             let c = s[i]
             current.append(c)
-            let next = s.index(after: i)
+            var next = s.index(after: i)
             if c == "$" && (i == s.startIndex || s[s.index(before: i)] != "\\") {
                 inMath.toggle()
+                if next < s.endIndex && s[next] == "$" {
+                    current.append("$")
+                    next = s.index(after: next)
+                }
             } else if !inMath {
                 let isBoundary = c == "\n"
                     || (terminators.contains(c) && (next == s.endIndex || s[next] == " " || s[next] == "\n"))

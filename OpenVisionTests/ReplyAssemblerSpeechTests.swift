@@ -74,7 +74,7 @@ final class ReplyAssemblerSpeechTests: XCTestCase {
         XCTAssertEqual(spoken(reading), [
             [prose("Bài 2 chấm 15.")],
             [prose("Dòng 1."), prose("Ta có"),
-             math("đen-ta phẩy bằng bê phẩy bình phương trừ a xê bằng 4 trừ 3 bằng 1")],
+             math("đen-ta phẩy bằng bê phẩy bình trừ a xê bằng 4 trừ 3 bằng 1")],
             [prose("Dòng 2."), prose("Vì"), math("đen-ta phẩy lớn hơn 0"),
              prose("nên phương trình có hai nghiệm phân biệt.")],
             [prose("Dòng 3."), math("ích một bằng 3"), math("ích hai bằng 1")],
@@ -95,7 +95,7 @@ final class ReplyAssemblerSpeechTests: XCTestCase {
         XCTAssertEqual(spoken(reading), [
             [prose("Câu 1: bê.")],
             [prose("Bài 2.")],
-            [prose("Dòng 1."), prose("Ta có"), math("ích bình phương trừ 4 ích cộng 3 bằng 0"),
+            [prose("Dòng 1."), prose("Ta có"), math("ích bình trừ 4 ích cộng 3 bằng 0"),
              prose("nên"), math("ích bằng 1"), prose("hoặc"), math("ích bằng 3")],
             [prose("Đáp số: Vậy"), math("ích thuộc tập hợp gồm 1 và 3")],
         ])

@@ -1,17 +1,17 @@
 // OpenVision - SystemMetrics.swift
-// Point-in-time device readings: memory, CPU, thermal, battery.
+// Point-in-time device readings: memory, CPU, thermal, battery (v4.0 C-05 deadlock-free).
 //
 // WHAT iOS WILL NOT GIVE US (so nobody re-searches for it):
 //   • Temperature in degrees — there is no public thermal-sensor API. `ProcessInfo.thermalState`
-//     is the sanctioned proxy and has four buckets. Android dashboards showing "skin 25.3°C /
-//     soc 32.6°C" read sysfs, which has no iOS equivalent.
+//     is the sanctioned proxy and has four buckets.
 //   • Per-core CPU frequency / per-cluster load — no public API. We report OUR process's CPU,
 //     summed across its threads, not the system's.
-//   • GPU utilisation — no public API. MLX inference load has to be inferred from tok/s.
+//   • GPU utilisation — no public API.
 //
-// Everything here is cheap enough to sample at ~1 Hz and is safe off the main thread.
+// Everything here is cheap enough to sample at ~1 Hz and NEVER blocks via `DispatchQueue.main.sync`.
 
 import Foundation
+import Synchronization
 import UIKit
 
 /// One sample of device state.
@@ -56,9 +56,62 @@ struct SystemMetrics: Sendable {
     }
 }
 
+/// Lock-free, deadlock-free async cache for `UIDevice.current.batteryLevel` (fixes C-05 `DispatchQueue.main.sync` deadlock).
+private final class BatteryLevelCache: @unchecked Sendable {
+    static let shared = BatteryLevelCache()
+
+    /// Stored as millipercent (`0...1000`), or `-1` when unknown/unavailable.
+    private let cachedMilliPercent = Atomic<Int>(-1)
+    private let setupScheduled = Atomic<Bool>(false)
+
+    private init() {}
+
+    func currentLevel() -> Float? {
+        if Thread.isMainThread {
+            let level = MainActor.assumeIsolated { Self.readOnMainAndCache() }
+            return level < 0 ? nil : level
+        }
+
+        if !setupScheduled.exchange(true, ordering: .acquiringAndReleasing) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    _ = Self.readOnMainAndCache()
+                    NotificationCenter.default.addObserver(
+                        forName: UIDevice.batteryLevelDidChangeNotification,
+                        object: nil,
+                        queue: .main
+                    ) { _ in
+                        MainActor.assumeIsolated {
+                            _ = Self.readOnMainAndCache()
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw = cachedMilliPercent.load(ordering: .acquiring)
+        return raw < 0 ? nil : Float(raw) / 1000.0
+    }
+
+    @MainActor
+    private static func readOnMainAndCache() -> Float {
+        if !UIDevice.current.isBatteryMonitoringEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
+        let level = UIDevice.current.batteryLevel
+        if level < 0 {
+            shared.cachedMilliPercent.store(-1, ordering: .releasing)
+        } else {
+            let milli = Int((min(max(level, 0), 1) * 1000.0).rounded())
+            shared.cachedMilliPercent.store(milli, ordering: .releasing)
+        }
+        return level
+    }
+}
+
 enum SystemMetricsReader {
 
-    /// Take a reading. Safe from any thread; each field degrades to 0/nil rather than throwing.
+    /// Take a reading. Safe from any thread with ZERO main-thread blocking; each field degrades to 0/nil.
     static func sample() -> SystemMetrics {
         SystemMetrics(
             memoryFootprintBytes: memoryFootprint(),
@@ -122,16 +175,9 @@ enum SystemMetricsReader {
         return total
     }
 
-    // MARK: - Battery
+    // MARK: - Battery (Deadlock-Free Async Cache — C-05)
 
     private static func batteryLevel() -> Float? {
-        let read: () -> Float = {
-            if !UIDevice.current.isBatteryMonitoringEnabled {
-                UIDevice.current.isBatteryMonitoringEnabled = true
-            }
-            return UIDevice.current.batteryLevel
-        }
-        let level: Float = Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
-        return level < 0 ? nil : level
+        BatteryLevelCache.shared.currentLevel()
     }
 }

@@ -1,7 +1,9 @@
 // OpenVision - ConversationListView.swift
-// Vietnamese History tab (PLAN.md §4.5, T5.5, T6.3):
-// External photo loading, native `SegmentCardView` math rendering (no KaTeX), offline "Đọc lại",
-// and v2.1 "Tiếp tục hội thoại" (`seedHistory`).
+// Vietnamese History tab (v4.0 — fixes §3 audit findings):
+// - Live `conversationManager` observation in `ConversationDetailView` (no stale `let conversation` copy).
+// - Resuming a conversation preserves problem photos via async `loadPhotoData(for:)` and skips `.system`/`.tool`.
+// - `MessageBubble` uses off-main `AsyncTurnPhotoView` and never observes `ReadingEngine.shared` per row.
+// - `ConversationRow` formats structured reading previews cleanly (never exposes raw `TYPE: ESSAY` tags).
 
 import SwiftUI
 
@@ -61,14 +63,20 @@ struct ConversationListView: View {
         List {
             ForEach(filteredConversations) { conversation in
                 NavigationLink {
-                    ConversationDetailView(conversation: conversation, selectedTab: $selectedTab)
+                    ConversationDetailView(
+                        conversationID: conversation.id,
+                        fallbackConversation: conversation,
+                        selectedTab: $selectedTab
+                    )
                 } label: {
                     ConversationRow(conversation: conversation)
                 }
+                .openVisionSettingsRow()
             }
             .onDelete(perform: deleteConversations)
         }
         .listStyle(.plain)
+        .openVisionSettingsCanvas()
     }
 
     private var filteredConversations: [Conversation] {
@@ -91,119 +99,181 @@ struct ConversationRow: View {
             HStack {
                 Text(conversation.title)
                     .font(.headline)
+                    .foregroundColor(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer()
                 Text(conversation.lastActivityAt.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.textSecondary)
             }
-            if let lastMessage = conversation.messages.last {
-                Text(MathPrettyText.format(lastMessage.content))
+            if let preview = previewText {
+                FormattedMathText(raw: preview)
+                    .equatable()
                     .font(.subheadline)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.textSecondary)
                     .lineLimit(2)
             }
             HStack(spacing: 10) {
                 Label("\(conversation.messages.count)", systemImage: "bubble.left")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Theme.textSecondary)
                 if conversation.hasPhotos {
                     Label("Có ảnh", systemImage: "photo")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(Theme.accentBright)
                 }
             }
         }
         .padding(.vertical, 4)
     }
+
+    private var previewText: String? {
+        guard let last = conversation.messages.last(where: { $0.role == .assistant || $0.role == .user }) else {
+            return nil
+        }
+        if let segments = last.reading?.segments, !segments.isEmpty {
+            return segments.prefix(2).map(\.displayText).joined(separator: " · ")
+        }
+        let trimmed = last.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.uppercased().hasPrefix("TYPE:") || EssayWireV3Parser.isEssayWireV3(trimmed) {
+            let plan = EssayWireV3Parser.parseToReadingPlan(trimmed)
+            let cleaned = plan.segments.prefix(2).map(\.displayText).joined(separator: " · ")
+            return cleaned.isEmpty ? trimmed : cleaned
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
 
 struct ConversationDetailView: View {
-    let conversation: Conversation
+    let conversationID: UUID
+    let fallbackConversation: Conversation
     @Binding var selectedTab: MainTabView.Tab
-    @ObservedObject private var readingEngine = ReadingEngine.shared
+
+    @ObservedObject private var conversationManager = ConversationManager.shared
+    @State private var isResuming = false
     @State private var resumed = false
 
+    init(
+        conversationID: UUID,
+        fallbackConversation: Conversation,
+        selectedTab: Binding<MainTabView.Tab>
+    ) {
+        self.conversationID = conversationID
+        self.fallbackConversation = fallbackConversation
+        _selectedTab = selectedTab
+    }
+
+    init(conversation: Conversation, selectedTab: Binding<MainTabView.Tab>) {
+        self.init(conversationID: conversation.id, fallbackConversation: conversation, selectedTab: selectedTab)
+    }
+
+    private var liveConversation: Conversation {
+        conversationManager.conversations.first(where: { $0.id == conversationID }) ?? fallbackConversation
+    }
+
     var body: some View {
+        let conversation = liveConversation
         ScrollView {
             LazyVStack(spacing: 12) {
-                ForEach(conversation.messages) { message in
+                ForEach(conversation.messages.filter { $0.role == .user || $0.role == .assistant }) { message in
                     MessageBubble(message: message)
                 }
             }
             .padding()
         }
+        .background(Theme.bg.ignoresSafeArea())
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    ConversationManager.shared.resumeConversation(conversation)
-                    GeminiLiveService.shared.seedHistory(
-                        from: conversation.messages.map { ($0.role == .user, $0.content, $0.reading) }
-                    )
-                    resumed = true
-                    selectedTab = .live
+                    resumeConversation(conversation)
                 } label: {
-                    Label(resumed ? "Đã mở lại" : "Tiếp tục", systemImage: resumed ? "checkmark.circle" : "arrow.right.circle")
+                    if isResuming {
+                        ProgressView()
+                    } else {
+                        Label(
+                            resumed ? "Đã mở lại" : "Tiếp tục",
+                            systemImage: resumed ? "checkmark.circle" : "arrow.right.circle"
+                        )
+                    }
                 }
-                .disabled(resumed)
+                .disabled(resumed || isResuming)
             }
+        }
+    }
+
+    /// Resumes conversation into Live while skipping `.system`/`.tool` messages and preserving photos!
+    private func resumeConversation(_ conversation: Conversation) {
+        isResuming = true
+        Task { @MainActor in
+            let eligible = conversation.messages.filter { $0.role == .user || $0.role == .assistant }
+            var seeded: [(isUser: Bool, text: String, reading: ReadingRecord?, photoData: Data?)] = []
+            seeded.reserveCapacity(eligible.count)
+
+            for msg in eligible {
+                let photo: Data?
+                if msg.role == .user && msg.hasPhoto {
+                    photo = await ConversationManager.shared.loadPhotoData(for: msg)
+                } else {
+                    photo = nil
+                }
+                seeded.append((
+                    isUser: msg.role == .user,
+                    text: msg.content,
+                    reading: msg.reading,
+                    photoData: photo
+                ))
+            }
+
+            ConversationManager.shared.resumeConversation(conversation)
+            GeminiLiveService.shared.seedHistory(from: seeded)
+            isResuming = false
+            resumed = true
+            selectedTab = .live
         }
     }
 }
 
+/// History message bubble — never observes `ReadingEngine.shared` per row and loads photos off-main.
 struct MessageBubble: View {
     let message: Message
-    @ObservedObject private var readingEngine = ReadingEngine.shared
 
     var body: some View {
         if message.role == .assistant, let reading = message.reading, !reading.segments.isEmpty {
-            let isCurrent = readingEngine.plan?.record == reading
             SegmentCardView(
                 record: reading,
                 cardID: "hist-\(message.id.uuidString)-",
-                activeSegmentIndex: isCurrent ? readingEngine.currentSegmentIndex : nil,
-                activeSpokenPiece: isCurrent ? readingEngine.currentPieceText : nil,
-                activeWordRange: isCurrent ? readingEngine.currentWordRange : nil,
-                isReadingActive: isCurrent && readingEngine.state == .reading,
                 onSelectSegment: { idx in
-                    if isCurrent {
-                        readingEngine.jump(to: idx)
-                    } else {
-                        readingEngine.replay(record: reading, startingAt: idx)
-                    }
+                    ReadingEngine.shared.replay(record: reading, startingAt: idx)
                 },
-                onReplay: { readingEngine.replay(record: reading) }
+                onReplay: { ReadingEngine.shared.replay(record: reading) }
             )
         } else {
             HStack {
                 if message.role == .user { Spacer(minLength: 40) }
                 VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 6) {
-                    if let data = ConversationManager.shared.photoData(for: message), let uiImage = UIImage(data: data) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(maxWidth: 220, maxHeight: 160)
-                            .cornerRadius(12)
-                            .clipped()
+                    if message.hasPhoto {
+                        AsyncTurnPhotoView(message: message, inlineData: nil, width: 220, height: 160)
                     }
-                    Text(MathPrettyText.format(message.content))
+                    FormattedMathText(raw: message.content)
+                        .equatable()
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(message.role == .user ? AnyShapeStyle(Theme.buttonGradient) : AnyShapeStyle(Color(.systemGray5)))
-                        .foregroundColor(message.role == .user ? Color.black.opacity(0.9) : .primary)
-                        .cornerRadius(16)
+                        .background(message.role == .user ? AnyShapeStyle(Theme.userBubbleGradient) : AnyShapeStyle(Theme.bgCard))
+                        .foregroundColor(Theme.textPrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                     HStack(spacing: 10) {
                         Text(message.timestamp.formatted(date: .omitted, time: .shortened))
                             .font(.caption2)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(Theme.textSecondary)
                         if message.role == .assistant {
                             Button {
                                 Task { @MainActor in
-                                    await AudioSessionManager.shared.ensurePlaybackRouteAsync(
-                                        preferGlasses: SettingsManager.shared.settings.preferGlassesMic
+                                    _ = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                                        preferGlasses: SettingsManager.shared.settings.preferGlassesMic,
+                                        isMicActive: VoiceCommandService.shared.isListening
                                     )
                                     TTSService.shared.speak(message.content)
                                 }
@@ -224,4 +294,5 @@ struct MessageBubble: View {
 #Preview {
     ConversationListView()
         .environmentObject(SettingsManager.shared)
+        .preferredColorScheme(.dark)
 }

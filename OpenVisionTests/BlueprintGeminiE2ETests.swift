@@ -19,6 +19,8 @@ final class BlueprintGeminiE2ETests: XCTestCase {
     private var savedProcessing: ((Bool) -> Void)?
     private var savedCapture: ((String) async -> Data?)?
     private var savedStatus: ((GeminiLiveStatus) -> Void)?
+    private var savedUseInteractionsAPI: Bool = true
+    private var savedUseResumableFilesUpload: Bool = true
 
     private let answer = """
     TYPE: ESSAY
@@ -36,6 +38,8 @@ final class BlueprintGeminiE2ETests: XCTestCase {
         savedProcessing = service.processingChangedCallback
         savedCapture = service.onCaptureRequested
         savedStatus = service.onStatusUpdate
+        savedUseInteractionsAPI = service.useInteractionsAPI
+        savedUseResumableFilesUpload = service.useResumableFilesUpload
 
         service.onCaptureRequested = nil
         service.onTextReceived = nil
@@ -45,13 +49,15 @@ final class BlueprintGeminiE2ETests: XCTestCase {
         service.onOutputTranscription = nil
         service.processingChangedCallback = nil
         service.onStatusUpdate = nil
+        service.useInteractionsAPI = false
+        service.useResumableFilesUpload = false
         service.apiKeysOverride = ["AQ.test-key-A", "AQ.test-key-B", "AQ.test-key-C"]
         service.perPhotoCleanContextOverride = true
         service.uploadProfileOverride = .fastDocument
         service.networkReachableOverride = true
         service.urlProtocolClasses = [GeminiStub.self]
         service.clearConversationHistory()
-        service.resetNetworkState()
+        await service.resetNetworkStateAsync()
         GeminiStub.reset()
     }
 
@@ -61,6 +67,8 @@ final class BlueprintGeminiE2ETests: XCTestCase {
         service.perPhotoCleanContextOverride = nil
         service.uploadProfileOverride = nil
         service.networkReachableOverride = nil
+        service.useInteractionsAPI = savedUseInteractionsAPI
+        service.useResumableFilesUpload = savedUseResumableFilesUpload
         service.onCaptureRequested = savedCapture
         service.onTextReceived = savedText
         service.onPartialAnswer = savedPartial
@@ -70,7 +78,7 @@ final class BlueprintGeminiE2ETests: XCTestCase {
         service.processingChangedCallback = savedProcessing
         service.onStatusUpdate = savedStatus
         service.clearConversationHistory()
-        service.resetNetworkState()
+        await service.resetNetworkStateAsync()
         GeminiStub.reset()
     }
 
@@ -91,7 +99,7 @@ final class BlueprintGeminiE2ETests: XCTestCase {
 
         let request = try XCTUnwrap(GeminiStub.captured.first)
         XCTAssertEqual(GeminiStub.captured.count, 1)
-        XCTAssertTrue(request.url.path.hasSuffix("/gemini-3.5-flash-lite:streamGenerateContent"))
+        XCTAssertTrue(request.url.path.hasSuffix("/\(GeminiLiveService.modelChain[0]):streamGenerateContent"))
         XCTAssertEqual(request.query("alt"), "sse")
         XCTAssertNil(request.query("key"))
         XCTAssertEqual(request.apiKey, "AQ.test-key-A")
@@ -99,7 +107,7 @@ final class BlueprintGeminiE2ETests: XCTestCase {
         let turn = try XCTUnwrap(request.contents.last)
         let sent = try XCTUnwrap(turn.imageData)
         let info = try XCTUnwrap(PhotoPayload.imageInfo(sent))
-        XCTAssertEqual(max(info.width, info.height), PhotoPayload.uploadMaxDimension)
+        XCTAssertEqual(max(info.width, info.height), 4032, "v4.0 Zero-Quality-Loss never downscales glasses photos")
         XCTAssertEqual(info.orientation, 1)
         XCTAssertEqual(turn.mediaResolution, "MEDIA_RESOLUTION_ULTRA_HIGH")
         XCTAssertEqual(turn.text, "giải câu này")
@@ -215,15 +223,33 @@ final class BlueprintGeminiE2ETests: XCTestCase {
         XCTAssertTrue(GeminiStub.captured[1].url.path.contains("/\(GeminiLiveService.modelChain[1]):"))
     }
 
-    func testDroppedStreamKeepsPartialV21Sections() async throws {
+    func testDroppedStreamRejectsSilentTruncationAndRecoversOnRetry() async throws {
+        // v4.0 N-01: a dropped SSE stream without finishReason="STOP" MUST NOT be treated as complete;
+        // it retries and seamlessly stitches the continuation after the last complete line.
         let partialReply = "TYPE: MCQ\nQ1: B\nQ2: C\nQ3: đang"
+        let continuationReply = "Q3: D"
         GeminiStub.enqueue(.stream(partialReply, dropAtEnd: true))
+        GeminiStub.enqueue(.stream(continuationReply))
+
         var finalText: String?
         service.onTextReceived = { finalText = $0 }
-        try await service.sendRESTMessage("câu 1 2 chọn gì", imageData: nil)
-        XCTAssertEqual(GeminiStub.captured.count, 1)
+        try await service.sendRESTMessage("câu 1 2 3 chọn gì", imageData: nil)
+        XCTAssertEqual(GeminiStub.captured.count, 2, "truncated SSE stream must trigger retry instead of silent success")
         let parsed = AnswerFormat.parse(try XCTUnwrap(finalText))
-        XCTAssertGreaterThanOrEqual(parsed.sections.count, 2)
+        XCTAssertGreaterThanOrEqual(parsed.sections.count, 3)
+
+        // When every retry drops without finishReason, the service rejects with .truncatedStream (N-01).
+        GeminiStub.reset()
+        service.clearConversationHistory()
+        for _ in 0...GeminiLiveService.maxNetworkRetries {
+            GeminiStub.enqueue(.stream(partialReply, dropAtEnd: true))
+        }
+        do {
+            try await service.sendRESTMessage("câu 1 2 chọn gì", imageData: nil)
+            XCTFail("expected truncated stream error when all retries drop without finishReason")
+        } catch {
+            XCTAssertEqual(service.lastFailureDetail, .truncatedStream)
+        }
     }
 
     func testSpokenAnswerPlaysCompletelyAndBargeInStaysClosedUntilTheEnd() async throws {
@@ -264,11 +290,12 @@ final class GeminiStub: URLProtocol {
 
         static func stream(_ text: String, dropAtEnd: Bool = false, signature: String? = nil, finishReason: String? = nil) -> Reply {
             var chunks = GeminiStub.sseChunks(text)
-            if signature != nil || finishReason != nil {
+            let resolvedFinishReason = finishReason ?? (dropAtEnd ? nil : "STOP")
+            if signature != nil || resolvedFinishReason != nil {
                 var part: [String: Any] = ["text": ""]
                 if let signature { part["thoughtSignature"] = signature }
                 var candidate: [String: Any] = ["content": ["role": "model", "parts": [part]]]
-                if let finishReason { candidate["finishReason"] = finishReason } else if signature != nil { candidate["finishReason"] = "STOP" }
+                if let resolvedFinishReason { candidate["finishReason"] = resolvedFinishReason }
                 let event: [String: Any] = ["candidates": [candidate]]
                 let json = (try? JSONSerialization.data(withJSONObject: event)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 chunks.append("data: \(json)\r\n\r\n")

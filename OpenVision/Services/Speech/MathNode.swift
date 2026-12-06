@@ -1,5 +1,6 @@
 // OpenVision - MathNode.swift
-// Syntax tree for the LaTeX subset Gemini writes in answers (PLAN.md §4.3). Pure Swift, Foundation only.
+// Syntax tree for the LaTeX subset Gemini writes in answers (PLAN.md §4.3, v4.0 ClearSpeak-VN v2.5).
+// Pure Swift, Foundation only, Sendable.
 
 import Foundation
 
@@ -11,8 +12,8 @@ import Foundation
 /// - `.number` holds digits with "." as the decimal separator, whatever the source used
 ///   ("2,5", "2{,}5" and "2.5" all become "2.5"); thousands separators are removed.
 /// - `.symbol` holds a canonical name: "infty", "emptyset", "forall", "exists", "nexists", "neg",
-///   "therefore", "because", "dots", "partial", or a number set "ℝ", "ℕ", "ℤ", "ℚ", "ℂ".
-indirect enum MathNode: Equatable {
+///   "therefore", "because", "dots", "partial", "nabla", or a number set "ℝ", "ℕ", "ℤ", "ℚ", "ℂ", "𝔼", "ℙ".
+indirect enum MathNode: Equatable, Sendable {
     /// Nothing (empty input, a missing argument such as `\frac{1}{}`).
     case empty
     case number(String)
@@ -31,11 +32,47 @@ indirect enum MathNode: Equatable {
     case power(MathNode, MathNode)
     case `subscript`(MathNode, MathNode)
     case root(index: MathNode?, MathNode)
-    /// `\sin^2 x`, `\log_2 8`, `f'(x)`, `f(x; y)`. The argument is nil for a bare `y'`.
+    /// `\sin^2 x`, `\log_2 8`, `f'(x)`, `f(x; y)`, `A_1(1; 2)`. The argument is nil for a bare `y'`.
     case function(MathFunction, MathNode?)
     /// Round brackets around a single expression.
     case group(MathNode)
     case abs(MathNode)
+    /// Vector / Lp norm: `\|x\|`, `\|\vec{u}\|`, `\|x\|_2`, `\|x\|_\infty`.
+    case norm(MathNode, p: MathNode?)
+    /// `\overline{z}` (complex conjugate), `\overline{A}` (complement event), `\bar{X}` (sample mean).
+    case overline(MathNode)
+    /// `\hat{i}`/`\hat{j}`/`\hat{k}` (unit vectors) or `\hat{\beta}` (statistical estimator).
+    case hat(MathNode)
+    /// Vietnamese cross product `[\vec{u}, \vec{v}]`.
+    case crossProduct(MathNode, MathNode)
+    /// Inner product `\langle u, v \rangle`.
+    case innerProduct(MathNode, MathNode)
+    /// Distance notation `d(A; (P))`, `d(M; d)`.
+    case distance(MathNode, MathNode)
+    /// Conditional probability `P(A | B)` / `P(A \mid B)`.
+    case conditionalProb(MathNode, MathNode)
+    /// Floor `\lfloor x \rfloor` and ceiling `\lceil x \rceil`.
+    case floor(MathNode)
+    case ceil(MathNode)
+    /// `\cancel{x}`: explicitly cancelled term.
+    case cancelled(MathNode)
+    /// `\underbrace{expr}_{label}` and `\overbrace{expr}^{label}`.
+    case underbrace(MathNode, label: MathNode?)
+    case overbrace(MathNode, label: MathNode?)
+    /// `A \xrightarrow{f} B`.
+    case annotatedArrow(MathNode, label: MathNode, MathNode)
+    /// `\stackrel{top}{base}`.
+    case stacked(top: MathNode, base: MathNode)
+    /// Partial derivative `\frac{\partial f}{\partial x}`, `\frac{\partial^2 z}{\partial x \partial y}`.
+    case partialDerivative(order: MathNode?, function: MathNode?, variables: [MathNode])
+    /// Leibniz ordinary derivative `\frac{dy}{dx}`, `\frac{d^2y}{dx^2}`.
+    case leibnizDerivative(order: MathNode?, function: MathNode?, variable: MathNode)
+    /// Higher-order derivative `f^{(n)}(x)`, `y^{(4)}`.
+    case higherDerivative(function: MathNode, order: MathNode, argument: MathNode?)
+    /// Expectation `\mathbb{E}[X]` / `E[X]`.
+    case expectation(MathNode)
+    /// Vector calculus operator: `\nabla f`, `\operatorname{div} F`, `\operatorname{rot} F`, `\operatorname{grad} f`.
+    case vectorOp(String, MathNode)
     case integral(kind: IntegralKind, lower: MathNode?, upper: MathNode?, body: MathNode, variable: MathNode?)
     case limit(variable: MathNode?, target: MathNode?, body: MathNode?)
     case sum(from: MathNode?, to: MathNode?, body: MathNode)
@@ -56,7 +93,7 @@ indirect enum MathNode: Equatable {
     /// Coordinates or a solution pair: `(x; y) = (1; 2)`, the arguments of `A(1; 3)`.
     case tuple([MathNode])
     /// Top-level items separated by "," or ";": `x_1 = 2, x_2 = 3`. Also a name and its equation,
-    /// separated by ":" (`d: x + 2y - 3 = 0`), and a `\forall` clause and its statement, by ",".
+    /// separated by ":" (`d: x + 2y - 3 = 0`, `(Oxy): z = 0`), and a `\forall` clause and its statement, by ",".
     case list([MathNode], separator: Character)
     /// `\begin{cases}` (or `\left\{ \begin{array} … \right.`): one entry per row, one node per column.
     case cases([[MathNode]])
@@ -70,22 +107,22 @@ indirect enum MathNode: Equatable {
 }
 
 /// Function application details. `name` is canonical: "sin", "cos", "tan", "cot", "log", "ln",
-/// "exp", "arcsin", … or a single letter for `f(x)`.
-struct MathFunction: Equatable {
+/// "exp", "arcsin", "rank", "tr", "ker", "Im", "span", "dim", "Var", "Cov", … or a single letter for `f(x)`.
+struct MathFunction: Equatable, Sendable {
     var name: String
     /// Number of primes: 1 for `f'`, 2 for `f''`.
     var primes: Int = 0
-    /// `\sin^2 x` → 2.
+    /// `\sin^2 x` -> 2.
     var power: MathNode? = nil
-    /// `\log_2 8` → 2.
+    /// `\log_2 8` -> 2; `A_1(1; 2)` -> 1.
     var base: MathNode? = nil
 }
 
-enum IntegralKind: String, Equatable {
+enum IntegralKind: String, Equatable, Sendable {
     case single, double, triple, contour
 }
 
-enum MatrixStyle: String, Equatable {
+enum MatrixStyle: String, Equatable, Sendable {
     /// pmatrix, bmatrix, Bmatrix, matrix
     case matrix
     /// vmatrix, Vmatrix
@@ -95,8 +132,8 @@ enum MatrixStyle: String, Equatable {
 }
 
 /// Binary operators. The raw value is the canonical command name; `PronunciationDictionary`
-/// overrides can use it as a key ("le" → "bé hơn hoặc bằng").
-enum BinaryOperator: String, Equatable, CaseIterable {
+/// overrides can use it as a key ("le" -> "bé hơn hoặc bằng").
+enum BinaryOperator: String, Equatable, CaseIterable, Sendable {
     case plus = "+"
     case minus = "-"
     case times = "times"
@@ -115,6 +152,7 @@ enum BinaryOperator: String, Equatable, CaseIterable {
     case elementOf = "in"
     case notElementOf = "notin"
     case subset = "subset"
+    case notSubset = "nsubset"
     case superset = "supset"
     case union = "cup"
     case intersection = "cap"
@@ -125,9 +163,12 @@ enum BinaryOperator: String, Equatable, CaseIterable {
     case similar = "sim"
     case congruent = "cong"
     case equivalent = "equiv"
+    case notEquivalent = "nequiv"
     case implies = "Rightarrow"
+    case impliedBy = "Leftarrow"
     case iff = "Leftrightarrow"
     case tendsTo = "to"
+    case mapsTo = "mapsto"
     case and = "land"
     case or = "lor"
     case compose = "circ"
@@ -137,8 +178,8 @@ enum BinaryOperator: String, Equatable, CaseIterable {
     var isRelation: Bool {
         switch self {
         case .equals, .notEqual, .less, .greater, .lessEqual, .greaterEqual, .approx, .elementOf,
-             .notElementOf, .subset, .superset, .perpendicular, .parallel, .notParallel, .similar, .congruent,
-             .equivalent, .tendsTo, .suchThat:
+             .notElementOf, .subset, .notSubset, .superset, .perpendicular, .parallel, .notParallel,
+             .similar, .congruent, .equivalent, .notEquivalent, .tendsTo, .mapsTo, .suchThat:
             return true
         default:
             return false
@@ -153,7 +194,7 @@ enum BinaryOperator: String, Equatable, CaseIterable {
     }
 }
 
-enum UnaryOperator: String, Equatable, CaseIterable {
+enum UnaryOperator: String, Equatable, CaseIterable, Sendable {
     case minus = "-"
     case plus = "+"
     case plusMinus = "pm"
@@ -189,10 +230,26 @@ extension MathNode {
         case .empty, .number, .identifier, .symbol, .unit, .text:
             return []
         case .binary(_, let l, let r), .fraction(let l, let r), .power(let l, let r), .subscript(let l, let r),
-             .setBuilder(let l, let r), .combination(let l, let r), .arrangement(let l, let r):
+             .setBuilder(let l, let r), .combination(let l, let r), .arrangement(let l, let r),
+             .crossProduct(let l, let r), .innerProduct(let l, let r), .distance(let l, let r),
+             .conditionalProb(let l, let r), .stacked(let l, let r):
             return [l, r]
-        case .unary(_, let x), .group(let x), .abs(let x), .vector(let x), .angle(let x), .triangle(let x):
+        case .unary(_, let x), .group(let x), .abs(let x), .overline(let x), .hat(let x),
+             .floor(let x), .ceil(let x), .cancelled(let x), .expectation(let x), .vectorOp(_, let x),
+             .vector(let x), .angle(let x), .triangle(let x):
             return [x]
+        case .norm(let x, let p):
+            return [x] + (p.map { [$0] } ?? [])
+        case .underbrace(let x, let label), .overbrace(let x, let label):
+            return [x] + (label.map { [$0] } ?? [])
+        case .annotatedArrow(let l, let label, let r):
+            return [l, label, r]
+        case .partialDerivative(let order, let fn, let vars):
+            return [order, fn].compactMap { $0 } + vars
+        case .leibnizDerivative(let order, let fn, let v):
+            return [order, fn].compactMap { $0 } + [v]
+        case .higherDerivative(let fn, let order, let arg):
+            return [fn, order] + (arg.map { [$0] } ?? [])
         case .juxtaposition(let xs), .set(let xs), .tuple(let xs), .list(let xs, _), .unknown(_, let xs):
             return xs
         case .root(let index, let x):
@@ -213,12 +270,18 @@ extension MathNode {
             return [x, lower, upper].compactMap { $0 }
         }
     }
+
+    /// True if any descendant identifier matches `name`.
+    func containsIdentifier(_ name: String) -> Bool {
+        if case .identifier(let n) = self, n == name { return true }
+        return children.contains { $0.containsIdentifier(name) }
+    }
 }
 
 // MARK: - Shape, as the readers see it
 
 extension MathNode {
-    /// One word-ish thing: a number, a letter, a symbol, a signed number, x₁.
+    /// One word-ish thing: a number, a letter, a symbol, a signed number, x₁, z̄, î.
     var isAtomicTerm: Bool {
         switch self {
         case .empty, .number, .identifier, .symbol, .unit:
@@ -231,6 +294,8 @@ extension MathNode {
             return x.isAtomicTerm
         case .subscript(let b, let s):
             return b.isAtomicTerm && s.isAtomicTerm
+        case .overline(let x), .hat(let x):
+            return x.isAtomicTerm
         default:
             return false
         }
@@ -257,16 +322,28 @@ extension MathNode {
         }
     }
 
-    /// The relation at the top of a cell (x + y = 3 → =), if any.
+    /// The relation at the top of a cell (x + y = 3 -> =), if any.
     var topRelation: BinaryOperator? {
         switch self {
         case .binary(let o, let l, _):
             if o.isRelation { return o }
-            return [.implies, .iff, .and, .or].contains(o) ? nil : l.topRelation
+            return [.implies, .impliedBy, .iff, .and, .or].contains(o) ? nil : l.topRelation
         case .juxtaposition(let xs):
             return xs.lazy.compactMap { $0.topRelation }.first
         default:
             return nil
+        }
+    }
+
+    /// True when the cell begins directly with a relation (e.g. `&= 3` in an aligned system).
+    var startsWithRelation: Bool {
+        switch self {
+        case .binary(let o, let l, _):
+            return o.isRelation && l == .empty
+        case .juxtaposition(let xs):
+            return xs.first?.startsWithRelation ?? false
+        default:
+            return false
         }
     }
 

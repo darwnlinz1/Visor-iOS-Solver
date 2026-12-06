@@ -1,5 +1,7 @@
 // OpenVision - SegmentCardView.swift
-// Structured v2.1 answer card rendered natively with MathPrettyText (no KaTeX/WebView, PLAN.md §4.5).
+// Structured v2.1 / v4.0 EssayWireV3 answer card rendered natively with MathPrettyText (no KaTeX/WebView).
+// Preserves exact interleaved order of MCQ & Essay segments, caches formatted math text, and isolates
+// 10-20x/sec TTS word ticks inside a tiny `ActiveSpokenHighlightLeaf` driven by `WordHighlightStore`.
 
 import SwiftUI
 
@@ -9,60 +11,78 @@ struct SegmentCardView: View {
     var activeSegmentIndex: Int? = nil
     var activeSpokenPiece: String? = nil
     var activeWordRange: NSRange? = nil
+    var wordHighlightStore: WordHighlightStore? = nil
     var isReadingActive: Bool = false
     var onSelectSegment: ((Int) -> Void)? = nil
     var onReplay: (() -> Void)? = nil
+
+    private enum SegmentGroup: Identifiable {
+        case mcqRun(id: Int, items: [(index: Int, segment: ReadingSegment)])
+        case single(index: Int, segment: ReadingSegment)
+
+        var id: Int {
+            switch self {
+            case .mcqRun(let id, _): return id
+            case .single(let index, _): return index
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             cardHeader
 
-            let mcqItems = indexedSegments.filter {
-                if case .mcq = $0.segment.kind { return true }
-                return false
-            }
-            let nonMcqItems = indexedSegments.filter {
-                if case .mcq = $0.segment.kind { return false }
-                return true
-            }
-
-            if !mcqItems.isEmpty {
-                mcqGrid(mcqItems)
-            }
-
-            if !nonMcqItems.isEmpty {
-                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                    ForEach(nonMcqItems, id: \.index) { item in
+            // Preserve original segment order while grouping contiguous MCQ runs into compact grids (fixes §3 reordering).
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                ForEach(groupedSegments) { group in
+                    switch group {
+                    case .mcqRun(_, let items):
+                        mcqGrid(items)
+                    case .single(let index, let segment):
+                        let isActive = activeSegmentIndex == index
                         SegmentRow(
-                            segment: item.segment,
-                            isActive: activeSegmentIndex == item.index,
-                            spokenPiece: activeSegmentIndex == item.index ? activeSpokenPiece : nil,
-                            wordRange: activeSegmentIndex == item.index ? activeWordRange : nil,
-                            isReadingActive: isReadingActive && activeSegmentIndex == item.index
+                            segment: segment,
+                            segmentIndex: index,
+                            isActive: isActive,
+                            fallbackSpokenPiece: isActive ? activeSpokenPiece : nil,
+                            fallbackWordRange: isActive ? activeWordRange : nil,
+                            wordHighlightStore: isActive ? wordHighlightStore : nil,
+                            isReadingActive: isReadingActive && isActive
                         ) {
-                            onSelectSegment?(item.index)
+                            onSelectSegment?(index)
                         }
-                        .id("\(cardID)seg-\(item.segment.id)")
+                        .id("\(cardID)seg-\(segment.id)")
                     }
                 }
             }
         }
         .padding(Theme.Spacing.md)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                .fill(Theme.bgCard.opacity(0.95))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .stroke(
-                            activeSegmentIndex != nil ? Theme.accent.opacity(0.45) : Theme.bgElevatedStroke,
-                            lineWidth: 1
-                        )
-                )
+        .liquidGlassCard(
+            cornerRadius: Theme.Radius.card,
+            style: activeSegmentIndex != nil ? .tinted(Theme.accent) : .surface
         )
     }
 
-    private var indexedSegments: [(index: Int, segment: ReadingSegment)] {
-        record.segments.enumerated().map { (index: $0.offset, segment: $0.element) }
+    private var groupedSegments: [SegmentGroup] {
+        var groups: [SegmentGroup] = []
+        var currentMCQRun: [(index: Int, segment: ReadingSegment)] = []
+
+        func flushMCQ() {
+            guard let first = currentMCQRun.first else { return }
+            groups.append(.mcqRun(id: first.index, items: currentMCQRun))
+            currentMCQRun.removeAll(keepingCapacity: true)
+        }
+
+        for (idx, seg) in record.segments.enumerated() {
+            if case .mcq = seg.kind {
+                currentMCQRun.append((index: idx, segment: seg))
+            } else {
+                flushMCQ()
+                groups.append(.single(index: idx, segment: seg))
+            }
+        }
+        flushMCQ()
+        return groups
     }
 
     private var cardHeader: some View {
@@ -79,7 +99,7 @@ struct SegmentCardView: View {
                 Button(action: onReplay) {
                     Label("Đọc lại", systemImage: "speaker.wave.2.fill")
                         .font(Theme.Typography.badge)
-                        .foregroundColor(.black.opacity(0.9))
+                        .foregroundColor(Theme.ctaForeground)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(Theme.buttonGradient))
@@ -131,7 +151,7 @@ struct SegmentCardView: View {
                                 .font(.caption2)
                                 .foregroundColor(Theme.accent)
                         }
-                        Text(MathPrettyText.format(item.segment.displayText))
+                        FormattedMathText(raw: item.segment.displayText)
                             .font(.subheadline.weight(isActive ? .bold : .semibold))
                             .foregroundColor(isActive ? Theme.accentBright : Theme.textPrimary)
                             .multilineTextAlignment(.leading)
@@ -157,11 +177,57 @@ struct SegmentCardView: View {
     }
 }
 
+/// Equatable leaf view that avoids re-running `MathPrettyText.format` when raw text is unchanged.
+struct FormattedMathText: View, Equatable {
+    let raw: String
+    private let formatted: String
+
+    init(raw: String) {
+        self.raw = raw
+        self.formatted = MathPrettyText.format(raw)
+    }
+
+    static func == (lhs: FormattedMathText, rhs: FormattedMathText) -> Bool {
+        lhs.raw == rhs.raw
+    }
+
+    var body: some View {
+        Text(formatted)
+    }
+}
+
+/// Isolated leaf view observing `WordHighlightStore` so 10-20x/sec TTS word ticks ONLY redraw this 1-line view.
+private struct ActiveSpokenHighlightLeaf: View {
+    @ObservedObject var store: WordHighlightStore
+    let segmentIndex: Int
+
+    var body: some View {
+        if store.activeSegmentIndex == segmentIndex, !store.currentPieceText.isEmpty {
+            highlightedSpokenLine(piece: store.currentPieceText, range: store.currentWordRange)
+                .font(.caption)
+                .padding(.top, 2)
+        }
+    }
+
+    private func highlightedSpokenLine(piece: String, range: NSRange?) -> Text {
+        var attributed = AttributedString(piece)
+        attributed.foregroundColor = Theme.textSecondary
+        if let range, let swiftRange = Range(range, in: piece),
+           let attrRange = Range(swiftRange, in: attributed) {
+            attributed[attrRange].foregroundColor = Theme.accentBright
+            attributed[attrRange].underlineStyle = .single
+        }
+        return Text("Đang đọc: ").foregroundColor(Theme.accent) + Text(attributed)
+    }
+}
+
 struct SegmentRow: View {
     let segment: ReadingSegment
+    var segmentIndex: Int = 0
     let isActive: Bool
-    var spokenPiece: String? = nil
-    var wordRange: NSRange? = nil
+    var fallbackSpokenPiece: String? = nil
+    var fallbackWordRange: NSRange? = nil
+    var wordHighlightStore: WordHighlightStore? = nil
     var isReadingActive: Bool = false
     let onTap: () -> Void
 
@@ -181,7 +247,8 @@ struct SegmentRow: View {
                             )
                     }
 
-                    Text(MathPrettyText.format(bodyText))
+                    FormattedMathText(raw: bodyText)
+                        .equatable()
                         .font(textFont)
                         .foregroundColor(textColor)
                         .multilineTextAlignment(.leading)
@@ -195,10 +262,14 @@ struct SegmentRow: View {
                     }
                 }
 
-                if isActive, let piece = spokenPiece, !piece.isEmpty {
-                    highlightedSpokenLine(piece: piece, range: wordRange)
-                        .font(.caption)
-                        .padding(.top, 2)
+                if isActive {
+                    if let store = wordHighlightStore {
+                        ActiveSpokenHighlightLeaf(store: store, segmentIndex: segmentIndex)
+                    } else if let piece = fallbackSpokenPiece, !piece.isEmpty {
+                        highlightedSpokenLine(piece: piece, range: fallbackWordRange)
+                            .font(.caption)
+                            .padding(.top, 2)
+                    }
                 }
             }
             .padding(.horizontal, 10)
