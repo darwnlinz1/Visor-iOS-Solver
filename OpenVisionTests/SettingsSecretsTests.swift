@@ -79,4 +79,15 @@ final class SettingsSecretsTests: XCTestCase {
         XCTAssertTrue(SettingsSecrets.write("", account: account), "clearing a key deletes it")
         XCTAssertEqual(SettingsSecrets.read(account), .none)
     }
+
+    func testKeychainServiceIsConstantWithLegacyMigrationFallbacks() {
+        XCTAssertEqual(SettingsSecrets.service, "com.openvision.secrets")
+        XCTAssertTrue(SettingsSecrets.legacyServices.contains("com.reybain.secrets"))
+        let bundleService = (Bundle.main.bundleIdentifier ?? "openvision") + ".settings"
+        XCTAssertTrue(SettingsSecrets.legacyServices.contains(bundleService))
+        XCTAssertFalse(SettingsSecrets.legacyServices.contains(SettingsSecrets.service))
+        XCTAssertTrue(
+            SettingsSecrets.fallbackFileWriteOptions.contains(.completeFileProtectionUntilFirstUserAuthentication)
+        )
+    }
 }

@@ -105,15 +105,24 @@ final class SettingsManager: ObservableObject {
     // MARK: - Public Methods
 
     func saveNow() {
+        let hadPending = saveTask != nil
         saveTask?.cancel()
         saveTask = nil
         performSave()
+        if hadPending {
+            onSettingsChanged?(settings)
+        }
     }
 
     func resetToDefaults() {
         secretsToClear = unreadableSecrets
+        let hadPendingBeforeReset = saveTask != nil
         settings = AppSettings()
+        let hadPendingAfterReset = saveTask != nil
         saveNow()
+        if !hadPendingBeforeReset && !hadPendingAfterReset {
+            onSettingsChanged?(settings)
+        }
     }
 
     // MARK: - Memory Management
@@ -153,8 +162,9 @@ final class SettingsManager: ObservableObject {
             let pending = unreadableSecrets.filter { account in
                 SettingsSecrets.fields.contains { $0.account == account && !settings[keyPath: $0.keyPath].isEmpty }
             }
-            let data = try encoder.encode(SettingsSecrets.forFile(settings, keepInFile: secretsKeptInFile.union(pending)))
-            try data.write(to: settingsURL, options: .atomic)
+            let keepInFile = secretsKeptInFile.union(pending)
+            let data = try encoder.encode(SettingsSecrets.forFile(settings, keepInFile: keepInFile))
+            try SettingsSecrets.writeProtectedFile(data, to: settingsURL)
             AppLog.debug(.settings, "Settings saved")
         } catch {
             AppLog.error(.settings, "Error saving settings: \(error.localizedDescription)")
@@ -206,7 +216,13 @@ final class SettingsManager: ObservableObject {
             }
         }
 
-        AppLog.warning(.settings, "Could not decode settings even leniently — using defaults")
+        let backupURL = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".bak")
+        do {
+            try SettingsSecrets.writeProtectedFile(data, to: backupURL)
+            AppLog.warning(.settings, "Could not decode settings even leniently — backed up corrupt file to \(backupURL.lastPathComponent) and using defaults")
+        } catch {
+            AppLog.warning(.settings, "Could not decode settings even leniently (backup to \(backupURL.lastPathComponent) failed: \(error.localizedDescription)) — using defaults")
+        }
         return defaults
     }
 

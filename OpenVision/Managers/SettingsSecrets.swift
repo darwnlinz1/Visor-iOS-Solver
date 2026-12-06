@@ -19,7 +19,7 @@ enum SettingsSecrets {
 
     /// What the Keychain said about one account: a value, nothing stored, or no answer (it can't
     /// be read before the phone's first unlock).
-    enum Stored: Equatable {
+    enum Stored: Equatable, Sendable {
         case value(String)
         case none
         case unreadable
@@ -51,18 +51,69 @@ enum SettingsSecrets {
         return stripped
     }
 
+    // MARK: - Fallback File Protection
+
+    /// Write options applied whenever settings or Keychain-fallback files are persisted to disk,
+    /// matching the Keychain's `AfterFirstUnlock` protection class.
+    static let fallbackFileWriteOptions: Data.WritingOptions = [
+        .atomic,
+        .completeFileProtectionUntilFirstUserAuthentication,
+    ]
+
+    /// Writes `data` atomically with `FileProtectionType.completeUntilFirstUserAuthentication`.
+    static func writeProtectedFile(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: fallbackFileWriteOptions)
+        applyFileProtection(to: url)
+    }
+
+    /// Explicitly enforces `FileProtectionType.completeUntilFirstUserAuthentication` on `url`.
+    static func applyFileProtection(to url: URL) {
+        do {
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+        } catch {
+            AppLog.warning(.settings, "Failed to apply file protection to \(url.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Keychain
 
-    private static let service = (Bundle.main.bundleIdentifier ?? "openvision") + ".settings"
+    /// Constant Keychain service decoupled from `CFBundleIdentifier` so sideload re-signing with a
+    /// different bundle ID does not orphan saved API keys.
+    static let service = "com.openvision.secrets"
 
-    private static func baseQuery(_ account: String) -> [String: Any] {
+    /// Legacy Keychain service names checked as read-fallback when migrating from older OpenVision
+    /// or Reybain builds.
+    static let legacyServices: [String] = {
+        var candidates: [String] = []
+        func appendUnique(_ candidate: String) {
+            if !candidate.isEmpty && candidate != service && !candidates.contains(candidate) {
+                candidates.append(candidate)
+            }
+        }
+        appendUnique("com.reybain.secrets")
+        appendUnique((Bundle.main.bundleIdentifier ?? "openvision") + ".settings")
+        for legacy in [
+            "com.openvision.app.settings",
+            "com.openvision.settings",
+            "com.yourcompany.openvision.settings",
+            "openvision.settings",
+        ] {
+            appendUnique(legacy)
+        }
+        return candidates
+    }()
+
+    private static func baseQuery(_ account: String, serviceName: String = service) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
+         kSecAttrService as String: serviceName,
          kSecAttrAccount as String: account]
     }
 
-    static func read(_ account: String) -> Stored {
-        var query = baseQuery(account)
+    private static func readFromService(_ account: String, serviceName: String) -> Stored {
+        var query = baseQuery(account, serviceName: serviceName)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
@@ -74,9 +125,33 @@ enum SettingsSecrets {
         case errSecItemNotFound:
             return .none
         default:
-            NSLog("[Secrets] keychain read for %@ failed: %d", account, status)
+            AppLog.warning(.settings, "Keychain read for \(account) failed (status: \(status))")
             return .unreadable
         }
+    }
+
+    static func read(_ account: String) -> Stored {
+        let primary = readFromService(account, serviceName: service)
+        if primary != .none {
+            return primary
+        }
+        // Preserve `.unreadable` if any legacy service cannot be read (e.g. before first unlock)
+        // so callers never mistake a locked legacy secret for an empty/missing key.
+        var sawUnreadable = false
+        for legacyService in legacyServices {
+            switch readFromService(account, serviceName: legacyService) {
+            case .value(let value):
+                // Best-effort migrate into the constant primary service so future bundle-ID
+                // changes never lose the key.
+                _ = write(value, account: account)
+                return .value(value)
+            case .unreadable:
+                sawUnreadable = true
+            case .none:
+                continue
+            }
+        }
+        return sawUnreadable ? .unreadable : .none
     }
 
     /// Store `value`, or delete the item when it's empty. Returns whether the Keychain took it.
@@ -84,7 +159,17 @@ enum SettingsSecrets {
     static func write(_ value: String, account: String) -> Bool {
         if value.isEmpty {
             let status = SecItemDelete(baseQuery(account) as CFDictionary)
-            return status == errSecSuccess || status == errSecItemNotFound
+            var allCleared = (status == errSecSuccess || status == errSecItemNotFound)
+            for legacyService in legacyServices {
+                let legacyStatus = SecItemDelete(baseQuery(account, serviceName: legacyService) as CFDictionary)
+                if legacyStatus != errSecSuccess && legacyStatus != errSecItemNotFound {
+                    allCleared = false
+                }
+            }
+            if !allCleared {
+                AppLog.warning(.settings, "Keychain delete incomplete for \(account)")
+            }
+            return allCleared
         }
         // Accessible after first unlock, so replies still work in a pocket. Not "this device only"
         // (unlike the sign-in tokens): pasted API keys travel with an encrypted backup or Quick
@@ -97,7 +182,9 @@ enum SettingsSecrets {
         if status == errSecItemNotFound {
             status = SecItemAdd(baseQuery(account).merging(attributes) { $1 } as CFDictionary, nil)
         }
-        if status != errSecSuccess { NSLog("[Secrets] keychain save failed for %@: %d", account, status) }
+        if status != errSecSuccess {
+            AppLog.error(.settings, "Keychain save failed for \(account) (status: \(status))")
+        }
         return status == errSecSuccess
     }
 }

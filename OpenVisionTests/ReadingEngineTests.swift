@@ -1,5 +1,6 @@
 // OpenVision - ReadingEngineTests.swift
 // Pure Foundation unit tests for `ReadingMachine` (PLAN.md §4.4, T5.2).
+// Runs on Linux/macOS via scripts/swift-local/run.sh and in OpenVisionTests on iOS simulator.
 
 import XCTest
 @testable import OpenVision
@@ -11,11 +12,15 @@ final class ReadingEngineTests: XCTestCase {
         return ReplyAssembler(languageCode: lang, readLineNumbers: readLineNumbers).plan(turnID: UUID(), parsed: parsed)
     }
 
-    private func firstSpoken(in effects: [ReadingEffect]) -> ScheduledUtterance? {
-        for effect in effects {
-            if case .speak(let u) = effect { return u }
+    private func spokenUtterances(in effects: [ReadingEffect]) -> [ScheduledUtterance] {
+        effects.compactMap {
+            if case .speak(let u) = $0 { return u }
+            return nil
         }
-        return nil
+    }
+
+    private func firstSpoken(in effects: [ReadingEffect]) -> ScheduledUtterance? {
+        spokenUtterances(in: effects).first
     }
 
     func testMcqAndEssayUseSeparateRatesAndPauses() {
@@ -135,5 +140,82 @@ final class ReadingEngineTests: XCTestCase {
         let done = machine.finishAppending()
         XCTAssertEqual(machine.state, .finished)
         XCTAssertTrue(done.contains(.didFinish))
+    }
+
+    func testPauseResumeCycleAndLiveRateChangeReSpeaksCurrentPiece() {
+        let plan = makePlan(raw: "TYPE: MCQ\nQ1: A\nQ2: B")
+        var machine = ReadingMachine()
+        _ = machine.start(plan: plan)
+
+        let pauseEffects = machine.pause()
+        XCTAssertEqual(machine.state, .paused)
+        XCTAssertTrue(pauseEffects.contains(.pauseSpeech))
+
+        let resumeEffects = machine.resume()
+        XCTAssertEqual(machine.state, .reading)
+        XCTAssertTrue(resumeEffects.contains(.resumeSpeech))
+
+        let rateEffects = machine.setRateMultiplier(1.25)
+        XCTAssertEqual(machine.liveRateMultiplier, 1.25)
+        XCTAssertTrue(rateEffects.contains(.stopSpeech))
+        let resaid = firstSpoken(in: rateEffects)
+        XCTAssertEqual(resaid?.rate ?? 0, 0.5 * 1.25, accuracy: 0.001)
+    }
+
+    func testNavigationPreviousClampsAtIndexZeroAndStopKeepsPlan() {
+        let plan = makePlan(raw: "TYPE: MCQ\nQ1: A\nQ2: B\nQ3: C")
+        var machine = ReadingMachine()
+        _ = machine.start(plan: plan)
+
+        // Previous at index 0 stays clamped at 0.
+        _ = machine.previous()
+        XCTAssertEqual(machine.currentSegmentIndex, 0)
+
+        _ = machine.next()
+        XCTAssertEqual(machine.currentSegmentIndex, 1)
+
+        _ = machine.jump(toNumber: 3)
+        XCTAssertEqual(machine.currentSegmentIndex, 2)
+
+        _ = machine.repeatCurrent()
+        XCTAssertEqual(machine.currentSegmentIndex, 2)
+
+        let stopEffects = machine.stop()
+        XCTAssertEqual(machine.state, .idle)
+        XCTAssertNotNil(machine.plan, "stop() must preserve plan for later 'đọc lại'")
+        XCTAssertTrue(stopEffects.contains(.stopSpeech))
+
+        _ = machine.restartFromBeginning()
+        XCTAssertEqual(machine.state, .reading)
+        XCTAssertEqual(machine.currentSegmentIndex, 0)
+    }
+
+    func testReadLineNumbersConfigAppliesDynamicallyOnReplay() {
+        // Assembled WITH "Dòng 1." baked in, then replayed with readLineNumbers = false.
+        let planWithNumbers = makePlan(raw: "TYPE: ESSAY\nL1: Ta có $x = 2$.")
+        var config = ReadingConfig.default
+        config.readLineNumbers = false
+        var machine = ReadingMachine(config: config)
+        let withoutNum = spokenUtterances(in: machine.start(plan: planWithNumbers))
+        XCTAssertFalse(withoutNum.first?.text.hasPrefix("Dòng 1") ?? true)
+
+        // Now toggle readLineNumbers = true on a plan assembled WITHOUT line numbers.
+        let parsed = AnswerFormat.parse("TYPE: ESSAY\nL1: Ta có $x = 2$.")
+        let planWithoutNumbers = ReplyAssembler(languageCode: "vi", readLineNumbers: false).plan(turnID: UUID(), parsed: parsed)
+        config.readLineNumbers = true
+        machine.updateConfig(config)
+        let withNum = spokenUtterances(in: machine.start(plan: planWithoutNumbers))
+        XCTAssertTrue(withNum.first?.text.hasPrefix("Dòng 1") ?? false)
+    }
+
+    func testSlowRatePresetIncludesHalfSpeed() {
+        XCTAssertEqual(ReadingMachine.ratePresets.first, 0.5)
+        let plan = makePlan(raw: "TYPE: ESSAY\nL1: Xin chào.")
+        var machine = ReadingMachine()
+        _ = machine.start(plan: plan)
+        _ = machine.stepRate(faster: false)
+        XCTAssertEqual(machine.liveRateMultiplier, 0.75)
+        _ = machine.stepRate(faster: false)
+        XCTAssertEqual(machine.liveRateMultiplier, 0.5)
     }
 }
