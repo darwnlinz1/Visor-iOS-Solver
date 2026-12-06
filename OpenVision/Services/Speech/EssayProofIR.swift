@@ -452,7 +452,7 @@ public struct EssayProofIR: Codable, Equatable, Sendable {
         trimmed.reserveCapacity(maxBytes)
         var bytes = 0
         for scalar in candidate.unicodeScalars {
-            let scalarBytes = scalar.utf8.count
+            let scalarBytes = String(scalar).utf8.count
             if bytes + scalarBytes > maxBytes { break }
             trimmed.unicodeScalars.append(scalar)
             bytes += scalarBytes

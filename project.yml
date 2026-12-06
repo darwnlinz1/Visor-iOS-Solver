@@ -110,7 +110,7 @@ packages:
   # can't distinguish "still talking" from "done"). Runs on the Neural Engine, off the CPU.
   FluidAudio:
     url: https://github.com/FluidInference/FluidAudio.git
-    exactVersion: "0.15.5"
+    exactVersion: "0.18.5"
 
 schemes:
   OpenVision:
