@@ -7,10 +7,22 @@
 //   `requiresOnDeviceRecognition = true` (never silently falls back to cloud without surfacing warning).
 // - Lesson 1 compliant: NEVER installs an `AVAudioEngine` mic tap; receives buffers via `appendAudioBuffer(_:)`.
 
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
 import Speech
 import Synchronization
+
+private final class OnDeviceSpeechOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didTrigger = false
+    func takeOnce() -> Bool {
+        lock.withLock {
+            if didTrigger { return false }
+            didTrigger = true
+            return true
+        }
+    }
+}
 
 /// On-device speech asset & engine readiness status for UI diagnostics and offline command gating.
 enum OnDeviceSpeechAssetStatus: String, Equatable, Sendable {
@@ -165,10 +177,11 @@ final class OnDeviceSpeechEngine: @unchecked Sendable {
 
         legacyTask?.cancel()
         legacyTask = nil
-        legacySinkLock.lock()
-        let req = legacyRequest
-        legacyRequest = nil
-        legacySinkLock.unlock()
+        let req: SFSpeechAudioBufferRecognitionRequest? = legacySinkLock.withLock {
+            let existing = legacyRequest
+            legacyRequest = nil
+            return existing
+        }
         req?.endAudio()
 
         ringBuffer.reset()
@@ -366,14 +379,13 @@ final class OnDeviceSpeechEngine: @unchecked Sendable {
             let outCapacity = AVAudioFrameCount(Double(count) * ratio) + 256
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { continue }
 
-            var supplied = false
+            let once = OnDeviceSpeechOnceFlag()
             var convError: NSError?
             converter.convert(to: outBuffer, error: &convError) { _, status in
-                if supplied {
+                guard once.takeOnce() else {
                     status.pointee = .noDataNow
                     return nil
                 }
-                supplied = true
                 status.pointee = .haveData
                 return inBuffer
             }

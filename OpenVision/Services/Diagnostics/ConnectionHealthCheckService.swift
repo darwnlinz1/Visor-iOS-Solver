@@ -249,9 +249,9 @@ final class ConnectionHealthCheckService: ObservableObject {
 
     // MARK: - Injected Probes (overridable by `impl-ui-wiring` and unit tests)
 
-    var glassesProbe: @MainActor () async -> GlassesHealthSnapshot
-    var audioRouteProbe: @MainActor () async -> LivePlaybackRouteStatus
-    var networkProbe: () async -> NetworkProbeResult
+    var glassesProbe: @MainActor @Sendable () async -> GlassesHealthSnapshot
+    var audioRouteProbe: @MainActor @Sendable () async -> LivePlaybackRouteStatus
+    var networkProbe: @Sendable () async -> NetworkProbeResult
     var ttsSelfTest: @MainActor (_ summaryText: String) async -> SpeechSelfTestOutcome
     var warningHapticTrigger: @MainActor (_ pulses: Int) -> Void
 
@@ -285,9 +285,9 @@ final class ConnectionHealthCheckService: ObservableObject {
     }
 
     init(
-        glassesProbe: @escaping @MainActor () async -> GlassesHealthSnapshot,
-        audioRouteProbe: @escaping @MainActor () async -> LivePlaybackRouteStatus,
-        networkProbe: @escaping () async -> NetworkProbeResult,
+        glassesProbe: @escaping @MainActor @Sendable () async -> GlassesHealthSnapshot,
+        audioRouteProbe: @escaping @MainActor @Sendable () async -> LivePlaybackRouteStatus,
+        networkProbe: @escaping @Sendable () async -> NetworkProbeResult,
         ttsSelfTest: @escaping @MainActor (_ summaryText: String) async -> SpeechSelfTestOutcome,
         warningHapticTrigger: @escaping @MainActor (_ pulses: Int) -> Void
     ) {
@@ -545,18 +545,25 @@ final class ConnectionHealthCheckService: ObservableObject {
         }
     }
 
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var didTrigger = false
+        func takeOnce() -> Bool {
+            lock.withLock {
+                if didTrigger { return false }
+                didTrigger = true
+                return true
+            }
+        }
+    }
+
     private static func snapshotNWPath() async -> NWPath {
         await withCheckedContinuation { continuation in
             let monitor = NWPathMonitor()
             let queue = DispatchQueue(label: "com.openvision.health-nwpath")
-            let once = NSLock()
-            var resumed = false
+            let once = OnceFlag()
             monitor.pathUpdateHandler = { path in
-                once.lock()
-                let shouldResume = !resumed
-                resumed = true
-                once.unlock()
-                guard shouldResume else { return }
+                guard once.takeOnce() else { return }
                 monitor.cancel()
                 continuation.resume(returning: path)
             }

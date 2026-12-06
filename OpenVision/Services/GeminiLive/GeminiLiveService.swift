@@ -374,14 +374,14 @@ final class GeminiLiveService: ObservableObject {
 
     // MARK: - Endpoint & Dec 2026 Models (N-02, Settings-overridable)
 
-    static let apiHost = "generativelanguage.googleapis.com"
-    static let defaultModelChain = [
+    nonisolated static let apiHost = "generativelanguage.googleapis.com"
+    nonisolated static let defaultModelChain = [
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite"
     ]
-    private static let customModelChainDefaultsKey = "openvision.v4.customModelChain"
+    private nonisolated static let customModelChainDefaultsKey = "openvision.v4.customModelChain"
 
     /// Settings-overridable active model chain (Dec 2026 default).
     nonisolated static var modelChain: [String] {

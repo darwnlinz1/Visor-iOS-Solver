@@ -379,7 +379,7 @@ public actor CircuitBreakerEngine {
         // Standard / Rule 3 cross-key search: healthy keys across model priority chain.
         let keyCount = keys.count
         for model in modelChain {
-            if isModelOpen(model: model, now: now) { continue }
+            if isModelOpenSync(model: model, now: now) { continue }
             for offset in 0..<keyCount {
                 let idx = (roundRobinKeyCursor + offset) % keyCount
                 let candidateKey = keys[idx]
@@ -439,7 +439,7 @@ public actor CircuitBreakerEngine {
         }
 
         for model in modelChain {
-            if isModelOpen(model: model, now: now) { continue }
+            if isModelOpenSync(model: model, now: now) { continue }
             for offset in 0..<keys.count {
                 let idx = (roundRobinKeyCursor + offset) % keys.count
                 let kh = Self.keyHash(for: keys[idx])
@@ -463,7 +463,7 @@ public actor CircuitBreakerEngine {
 
     public func isModelOpen(model: String, now: Date = Date()) async -> Bool {
         await hydrateIfNeeded()
-        return isModelOpen(model: model, now: now)
+        return isModelOpenSync(model: model, now: now)
     }
 
     public func resetAll() async {
@@ -507,13 +507,13 @@ public actor CircuitBreakerEngine {
         (keyOpenUntil[keyHash] ?? .distantPast) > now
     }
 
-    private func isModelOpen(model: String, now: Date) -> Bool {
+    private func isModelOpenSync(model: String, now: Date) -> Bool {
         (modelOpenUntil[model] ?? .distantPast) > now
     }
 
     private func isBlocked(model: String, keyHash: String, now: Date) -> Bool {
         if isKeyOpen(keyHash: keyHash, now: now) { return true }
-        if isModelOpen(model: model, now: now) { return true }
+        if isModelOpenSync(model: model, now: now) { return true }
         return (pairOpenUntil["\(model)|\(keyHash)"] ?? .distantPast) > now
     }
 

@@ -43,7 +43,7 @@ final class SessionBackgroundKeepAlive: ObservableObject {
     @Published private(set) var activeLeases: [BackgroundExecutionLease] = []
 
     /// Default hard safety ceiling (90 minutes) so a forgotten session cannot hold background audio forever.
-    static let defaultMaxDuration: TimeInterval = 90 * 60
+    nonisolated static let defaultMaxDuration: TimeInterval = 90 * 60
     /// Auto-release ceiling when the glasses hinge stays closed (3 minutes).
     var hingeClosedAutoReleaseSeconds: TimeInterval = 3 * 60
     /// Auto-release ceiling when no user/pipeline activity occurs (15 minutes).

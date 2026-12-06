@@ -59,8 +59,8 @@ final class ReadingEngine: ObservableObject {
     private var currentCharOffset: Int = 0
     private var pendingLeadIn: (text: String, languageCode: String)?
 
-    init(synthesizer: SpeechSynthesizing = TTSService.shared) {
-        self.synthesizer = synthesizer
+    init(synthesizer: SpeechSynthesizing? = nil) {
+        self.synthesizer = synthesizer ?? TTSService.shared
         wireSynthesizer()
     }
 

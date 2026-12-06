@@ -22,6 +22,18 @@ import Speech
 import AVFoundation
 
 /// Pre-captured photo context for "Capture First, Ask Later" workflow.
+private final class PhotoResumeOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didTrigger = false
+    func takeOnce() -> Bool {
+        lock.withLock {
+            if didTrigger { return false }
+            didTrigger = true
+            return true
+        }
+    }
+}
+
 struct CapturedPhotoContext {
     static let ttl: TimeInterval = 120.0
     static let maxUses = 5
@@ -410,16 +422,10 @@ final class RecentPhotoScanner: NSObject, ObservableObject, PHPhotoLibraryChange
                 options.isNetworkAccessAllowed = allowNetworkAccess
                 options.version = .current
 
-                var didResume = false
-                let lock = NSLock()
+                let once = PhotoResumeOnceFlag()
                 let resumeOnce: @Sendable (Data?) -> Void = { result in
-                    lock.lock()
-                    let shouldResume = !didResume
-                    if shouldResume { didResume = true }
-                    lock.unlock()
-                    if shouldResume {
-                        continuation.resume(returning: result)
-                    }
+                    guard once.takeOnce() else { return }
+                    continuation.resume(returning: result)
                 }
 
                 let timeoutTask = Task.detached {

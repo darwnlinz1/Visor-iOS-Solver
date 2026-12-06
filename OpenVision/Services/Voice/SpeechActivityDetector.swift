@@ -4,10 +4,22 @@
 // - `feed(_:)` copies raw PCM samples in O(1) into `LockFreeAudioRingBuffer`.
 // - Dedicated background consumer Task handles resampling (`AVAudioConverter`) and Silero VAD streaming.
 
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
 import Synchronization
 import FluidAudio
+
+private final class SpeechVADOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didTrigger = false
+    func takeOnce() -> Bool {
+        lock.withLock {
+            if didTrigger { return false }
+            didTrigger = true
+            return true
+        }
+    }
+}
 
 final class SpeechActivityDetector: @unchecked Sendable {
 
@@ -161,14 +173,13 @@ final class SpeechActivityDetector: @unchecked Sendable {
                         }
                     }
                     outBuf.frameLength = 0
-                    var supplied = false
+                    let once = SpeechVADOnceFlag()
                     var convError: NSError?
                     converter.convert(to: outBuf, error: &convError) { _, status in
-                        if supplied {
+                        guard once.takeOnce() else {
                             status.pointee = .noDataNow
                             return nil
                         }
-                        supplied = true
                         status.pointee = .haveData
                         return inBuf
                     }

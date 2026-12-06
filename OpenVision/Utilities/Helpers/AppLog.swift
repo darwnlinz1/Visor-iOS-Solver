@@ -274,7 +274,7 @@ private enum AppLogFormatter {
 final class AppLogStore: ObservableObject {
     static let shared = AppLogStore()
 
-    static let maxEntries = 2000
+    nonisolated static let maxEntries = 2000
 
     @Published private(set) var entries: [LogEntry] = []
 

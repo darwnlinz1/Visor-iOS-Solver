@@ -3,7 +3,19 @@
 // Runs strictly inside an actor off the Core Audio real-time render thread.
 
 import Foundation
-import AVFoundation
+@preconcurrency import AVFoundation
+
+private final class DirectAudioOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didTrigger = false
+    func takeOnce() -> Bool {
+        lock.withLock {
+            if didTrigger { return false }
+            didTrigger = true
+            return true
+        }
+    }
+}
 
 public enum DirectAudioEncoderError: LocalizedError, Sendable {
     case noActiveSession
@@ -259,14 +271,13 @@ public actor DirectAudioEncoder {
             throw DirectAudioEncoderError.encodingFailed("Failed to allocate conversion PCM buffer")
         }
 
-        var didSupplyInput = false
+        let once = DirectAudioOnceFlag()
         var convError: NSError?
         let status = converter.convert(to: outputBuffer, error: &convError) { _, outStatus in
-            if didSupplyInput {
+            guard once.takeOnce() else {
                 outStatus.pointee = .noDataNow
                 return nil
             }
-            didSupplyInput = true
             outStatus.pointee = .haveData
             return buffer
         }

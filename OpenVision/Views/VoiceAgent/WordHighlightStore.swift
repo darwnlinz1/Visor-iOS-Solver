@@ -24,7 +24,8 @@ final class WordHighlightStore: ObservableObject {
     init() {}
 
     /// Binds to `ReadingEngine` word-range and piece-text publishers once.
-    func bind(to engine: ReadingEngine = .shared) {
+    func bind(to engine: ReadingEngine? = nil) {
+        let engine = engine ?? .shared
         guard !isBound else { return }
         isBound = true
 
