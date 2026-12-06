@@ -1,14 +1,14 @@
 // OpenVision - ReadingModel.swift
-// What one answer looks like once it is ready to be read aloud and shown (PLAN.md §4.4).
+// What one answer looks like once it is ready to be read aloud and shown (PLAN.md §4.4, v4.0).
 //
 // Pure Foundation (no UIKit/AVFoundation): built on Linux by scripts/swift-local/run.sh and on iOS.
-// `ReplyAssembler` builds these values from `AnswerFormat` sections; `ReadingEngine` reads them;
+// `ReplyAssembler` and `EssayWireV3Parser` build these values; `ReadingEngine` reads them;
 // History stores `ReadingRecord`. Speech pieces are NOT stored here: they are rebuilt with
 // `VietMathSpeech` when a segment is read, with the settings of that moment.
 
 import Foundation
 
-/// The four answer shapes of format v2.1 (PLAN.md §4.2).
+/// The four answer shapes of format v2.1 / EssayWireV3 (PLAN.md §4.2).
 enum AnswerType: String, CaseIterable, Equatable, Sendable {
     case mcq, essay, mixed, other
 }
@@ -45,6 +45,23 @@ struct ReadingSegment: Identifiable, Codable, Equatable, Sendable {
         case notice
     }
 
+    /// Optional EssayWireV3 semantic role for hierarchical navigation (`"tóm tắt"`, `"đọc bảng biến thiên"`, `"bước n"`).
+    enum Role: String, Codable, Equatable, Sendable {
+        case ocr
+        case condition
+        case given
+        case goal
+        case stepHeader
+        case line
+        case variationTable
+        case verification
+        case boxed
+        case final
+        case mcq
+        case answer
+        case notice
+    }
+
     /// Position in the plan (0, 1, 2, …). Stable while the answer streams in.
     var id: Int
     var kind: Kind
@@ -54,6 +71,56 @@ struct ReadingSegment: Identifiable, Codable, Equatable, Sendable {
     var displayText: String
     /// Read aloud (after `VietMathSpeech` turns the `$…$` formulas into words): "Câu 3: a đúng, b sai, c đúng, d sai."
     var speechText: String
+
+    // MARK: - Optional v4.0 EssayWireV3 metadata (default nil for full backward compatibility)
+
+    /// 1-based proof step index (`@STEP|n=...`) so `"bước n"` / `"đọc lại bước n"` jumps accurately.
+    var stepNumber: Int?
+    /// Hierarchical line identifier (`@LINE|id=1.2`).
+    var lineID: String?
+    /// Semantic role within an `EssayProofIR` reading plan.
+    var role: Role?
+    /// Optional natural Vietnamese teacher narration override (`@SAY|id=...|text=...`) for ultra-rare notation.
+    /// `speechText` and `displayText` still preserve the original LaTeX for offline AST Zoom!
+    var sayOverride: String?
+    /// Per-segment semantic disambiguation hints (`@HINTS|id=...|map=...`).
+    var semanticHints: [String: String]?
+    /// Subject domain (`@META|domain=...`).
+    var domain: MathSpeechDomain?
+    /// Academic level (`@META|level=...`).
+    var mathLevel: MathEducationLevel?
+    /// Explicit trailing pause requested by `@LINE|pause=...` (milliseconds).
+    var pauseAfterMs: Int?
+
+    init(
+        id: Int,
+        kind: Kind,
+        title: String,
+        displayText: String,
+        speechText: String,
+        stepNumber: Int? = nil,
+        lineID: String? = nil,
+        role: Role? = nil,
+        sayOverride: String? = nil,
+        semanticHints: [String: String]? = nil,
+        domain: MathSpeechDomain? = nil,
+        mathLevel: MathEducationLevel? = nil,
+        pauseAfterMs: Int? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.displayText = displayText
+        self.speechText = speechText
+        self.stepNumber = stepNumber
+        self.lineID = lineID
+        self.role = role
+        self.sayOverride = sayOverride
+        self.semanticHints = semanticHints
+        self.domain = domain
+        self.mathLevel = mathLevel
+        self.pauseAfterMs = pauseAfterMs
+    }
 }
 
 extension ReadingSegment.Kind {

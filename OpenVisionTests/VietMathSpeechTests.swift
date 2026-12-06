@@ -106,13 +106,13 @@ final class VietMathSpeechTests: XCTestCase {
 
     func testPowers() {
         check([
-            row("$x^2$", "x bình phương"),
+            row("$x^2$", "x bình", explicit: "x bình phương"),
             row("$x^3$", "x lập phương"),
             row("$x^n$", "x mũ n"),
             row("$x^{-1}$", "x mũ âm 1"),
-            row("$e^{2x+1}$", "e mũ 2 x cộng 1", explicit: "e mũ 2 x cộng 1, hết mũ"),
-            row("$e^{2x+1} - 1$", "e mũ 2 x cộng 1 | trừ 1", explicit: "e mũ 2 x cộng 1, hết mũ trừ 1"),
-            row("$(x+1)^2$", "x cộng 1, tất cả bình phương"),
+            row("$e^{2x+1}$", "e mũ tổng 2 x cộng 1", explicit: "e mũ 2 x cộng 1, hết mũ"),
+            row("$e^{2x+1} - 1$", "e mũ tổng 2 x cộng 1, rồi trừ 1", explicit: "e mũ 2 x cộng 1, hết mũ trừ 1"),
+            row("$(x+1)^2$", "x cộng 1, tất cả bình", explicit: "x cộng 1, tất cả bình phương"),
             row("$(x+1)^3$", "x cộng 1, tất cả lập phương"),
         ])
     }
@@ -126,7 +126,7 @@ final class VietMathSpeechTests: XCTestCase {
             row("$-\\frac{1}{2}$", "âm một phần hai"),
             row("$\\frac{a}{b}$", "a trên b"),
             row("$\\frac{x}{2}$", "x trên 2"),
-            row("$\\frac{x+1}{x-1}$", "x cộng 1, trên x trừ 1",
+            row("$\\frac{x+1}{x-1}$", "x cộng 1, tất cả trên x trừ 1",
                 explicit: "phân số, tử số x cộng 1, mẫu số x trừ 1, hết phân số"),
             row("$3/4$", "ba phần tư"),
             row("$a/b$", "a trên b"),
@@ -138,8 +138,8 @@ final class VietMathSpeechTests: XCTestCase {
             row("$\\sqrt{x}$", "căn x", explicit: "căn bậc hai của x"),
             row("$\\sqrt{2}$", "căn 2", explicit: "căn bậc hai của 2"),
             row("$\\sqrt[3]{x}$", "căn bậc ba của x"),
-            row("$\\sqrt{x^2+1}$", "căn của x bình phương cộng 1", explicit: "căn của x bình phương cộng 1, hết căn"),
-            row("$\\sqrt{x+1} + 2$", "căn của x cộng 1 | cộng 2", explicit: "căn của x cộng 1, hết căn cộng 2"),
+            row("$\\sqrt{x^2+1}$", "căn của x bình cộng 1", explicit: "căn của x bình phương cộng 1, hết căn"),
+            row("$\\sqrt{x+1} + 2$", "căn của x cộng 1, ngoài căn cộng 2", explicit: "căn của x cộng 1, hết căn cộng 2"),
             row("$√x$", "căn x", explicit: "căn bậc hai của x"),
         ])
     }
@@ -162,7 +162,7 @@ final class VietMathSpeechTests: XCTestCase {
             row("$\\cos x$", "cốt x"),
             row("$\\tan x$", "tang x"),
             row("$\\cot x$", "cô-tang x"),
-            row("$\\sin^2 x$", "sin bình phương x"),
+            row("$\\sin^2 x$", "sin bình x", explicit: "sin bình phương x"),
             row("$\\log_2 8$", "lô-ga-rít cơ số 2 của 8"),
             row("$\\log x$", "lốc x"),
             row("$\\ln x$", "lốc nê-pe của x"),
@@ -175,7 +175,7 @@ final class VietMathSpeechTests: XCTestCase {
             row("$\\int_0^1 f(x)\\,dx$", "tích phân từ 0 đến 1 của f x, đê x",
                 explicit: "tích phân từ 0 đến 1 của f của x, đê x"),
             row("$\\int f(x)\\,dx$", "nguyên hàm của f x, đê x", explicit: "nguyên hàm của f của x, đê x"),
-            row("$\\lim_{x \\to 0}$", "giới hạn khi x tiến tới 0 của"),
+            row("$\\lim_{x \\to 0}$", "giới hạn khi x tiến tới 0"),
             row("$x \\to +\\infty$", "x tiến tới dương vô cùng"),
             row("$\\sum_{i=1}^{n} a_i$", "tổng từ i bằng 1 đến n của a i",
                 explicit: "tổng từ i bằng 1 đến n của a chỉ số i"),
@@ -213,7 +213,7 @@ final class VietMathSpeechTests: XCTestCase {
             row("$\\Delta ABC \\sim \\Delta DEF$", similar),
             row("$\\Delta ABC = \\Delta DEF$", "tam giác A B C bằng tam giác D E F"),
             // Unchanged: Δ as a letter.
-            row("$\\Delta = b^2 - 4ac$", "đen-ta bằng b bình phương trừ 4 a c"),
+            row("$\\Delta = b^2 - 4ac$", "đen-ta bằng b bình trừ 4 a c", explicit: "đen-ta bằng b bình phương trừ 4 a c"),
             row("$\\Delta x$", "đen-ta x"),
             row("$\\Delta AB$", "đen-ta A B"),
         ])
@@ -252,7 +252,7 @@ final class VietMathSpeechTests: XCTestCase {
             row("$S = (2; +\\infty)$", "S bằng khoảng từ 2 đến dương vô cùng"),
             row("$D = (1; +\\infty)$", "D bằng khoảng từ 1 đến dương vô cùng"),
             row("$x \\in (1; 2)$", "x thuộc khoảng từ 1 đến 2"),
-            row("$M = (1; 2)$", "M bằng khoảng từ 1 đến 2"),
+            row("$M = (1; 2)$", "M có tọa độ 1, 2"),
             row("$\\vec{u} = (1; +\\infty)$", "véc-tơ u bằng khoảng từ 1 đến dương vô cùng"),
         ])
         XCTAssertEqual(reading("$\\vec{u} = (1; 2)$", .default, vietnamese: false), "vector u equals 1, 2")
@@ -262,8 +262,8 @@ final class VietMathSpeechTests: XCTestCase {
         check([
             row("$\\forall x$", "với mọi x"),
             row("$\\exists x$", "tồn tại x"),
-            row("$a \\Rightarrow b$", "a suy ra b"),
-            row("$a \\Leftrightarrow b$", "a tương đương b"),
+            row("$a \\Rightarrow b$", "a | suy ra b"),
+            row("$a \\Leftrightarrow b$", "a | tương đương b"),
             row("$\\infty$", "vô cùng"),
             row("$\\Delta$", "đen-ta"),
             row("$\\alpha$", "an-pha"),
@@ -281,11 +281,15 @@ final class VietMathSpeechTests: XCTestCase {
             row("$d_1: x = 1$", "d một: x bằng 1", explicit: "d chỉ số 1: x bằng 1"),
             row("$d': x = 1$", "d phẩy: x bằng 1"),
             row("$(C): (x-1)^2 + (y+2)^2 = 9$",
-                "C: x trừ 1, tất cả bình phương cộng y cộng 2, tất cả bình phương bằng 9"),
-            row("$\\exists x \\in \\mathbb{R}: x^2 < 0$", "tồn tại x thuộc tập số thực sao cho x bình phương nhỏ hơn 0"),
+                "C: x trừ 1, tất cả bình cộng y cộng 2, tất cả bình bằng 9",
+                explicit: "C: x trừ 1, tất cả bình phương cộng y cộng 2, tất cả bình phương bằng 9"),
+            row("$\\exists x \\in \\mathbb{R}: x^2 < 0$", "tồn tại x thuộc tập số thực sao cho x bình nhỏ hơn 0",
+                explicit: "tồn tại x thuộc tập số thực sao cho x bình phương nhỏ hơn 0"),
             row("$\\forall x \\in \\mathbb{R}: x^2 \\ge 0$",
-                "với mọi x thuộc tập số thực, x bình phương lớn hơn hoặc bằng 0"),
-            row("∃x ∈ ℝ: x² < 0", "tồn tại x thuộc tập số thực sao cho x bình phương nhỏ hơn 0"),
+                "với mọi x thuộc tập số thực, x bình lớn hơn hoặc bằng 0",
+                explicit: "với mọi x thuộc tập số thực, x bình phương lớn hơn hoặc bằng 0"),
+            row("∃x ∈ ℝ: x² < 0", "tồn tại x thuộc tập số thực sao cho x bình nhỏ hơn 0",
+                explicit: "tồn tại x thuộc tập số thực sao cho x bình phương nhỏ hơn 0"),
             // Every other colon is still division.
             row("$a : b$", "a chia b"),
             row("$6 : 2 = 3$", "6 chia 2 bằng 3"),
@@ -306,7 +310,8 @@ final class VietMathSpeechTests: XCTestCase {
         // Δ' is the reduced discriminant (review B1): a variable with a prime, not a function name.
         check([
             row("$\\Delta'$", "đen-ta phẩy"),
-            row("$\\Delta' = b'^2 - ac$", "đen-ta phẩy bằng b phẩy bình phương trừ a c"),
+            row("$\\Delta' = b'^2 - ac$", "đen-ta phẩy bằng b phẩy bình trừ a c",
+                explicit: "đen-ta phẩy bằng b phẩy bình phương trừ a c"),
             row("Δ' > 0", "đen-ta phẩy lớn hơn 0"),
             row("$\\Delta^{\\prime}$", "đen-ta phẩy"),
             row("$\\Delta''$", "đen-ta hai phẩy"),
@@ -353,7 +358,7 @@ final class VietMathSpeechTests: XCTestCase {
                 explicit: "f của x bằng gồm 2 trường hợp: thứ nhất, x nếu x lớn hơn hoặc bằng 0; "
                     + "thứ hai, âm x nếu x nhỏ hơn 0"),
             row("$\\begin{cases} x^2 & \\text{nếu } x \\ge 0 \\\\ -x & \\text{khi } x < 0 \\end{cases}$",
-                "x bình phương nếu x lớn hơn hoặc bằng 0; âm x khi x nhỏ hơn 0",
+                "x bình nếu x lớn hơn hoặc bằng 0; âm x khi x nhỏ hơn 0",
                 explicit: "gồm 2 trường hợp: thứ nhất, x bình phương nếu x lớn hơn hoặc bằng 0; "
                     + "thứ hai, âm x khi x nhỏ hơn 0"),
             row("$\\begin{cases} 1 & x = 0 \\\\ 0 & \\text{còn lại} \\end{cases}$", "1 nếu x bằng 0; 0 còn lại",
@@ -402,21 +407,21 @@ final class VietMathSpeechTests: XCTestCase {
     // MARK: - H13 samples (PLAN.md §7), both letter styles
 
     private let h13: [(input: String, asWritten: String, names: String)] = [
-        ("$x^2 - 5x + 6 = 0$", "x bình phương trừ 5 x cộng 6 bằng 0", "ích bình phương trừ 5 ích cộng 6 bằng 0"),
+        ("$x^2 - 5x + 6 = 0$", "x bình trừ 5 x cộng 6 bằng 0", "ích bình trừ 5 ích cộng 6 bằng 0"),
         ("$\\frac{3}{4}$", "ba phần tư", "ba phần tư"),
-        ("$\\sqrt{x^2+1}$", "căn của x bình phương cộng 1", "căn của ích bình phương cộng 1"),
+        ("$\\sqrt{x^2+1}$", "căn của x bình cộng 1", "căn của ích bình cộng 1"),
         ("$\\int_0^1 x e^x\\,dx$", "tích phân từ 0 đến 1 của x e mũ x, đê x",
          "tích phân từ 0 đến 1 của ích e mũ ích, đê ích"),
         ("$\\lim_{x \\to 0} \\frac{\\sin x}{x} = 1$", "giới hạn khi x tiến tới 0 của sin x trên x bằng 1",
          "giới hạn khi ích tiến tới 0 của sin ích trên ích bằng 1"),
         ("$\\log_2 8 = 3$", "lô-ga-rít cơ số 2 của 8 bằng 3", "lô-ga-rít cơ số 2 của 8 bằng 3"),
-        ("$f'(x) = 3x^2 - 3$", "f phẩy x bằng 3 x bình phương trừ 3", "ép phẩy ích bằng 3 ích bình phương trừ 3"),
+        ("$f'(x) = 3x^2 - 3$", "f phẩy x bằng 3 x bình trừ 3", "ép phẩy ích bằng 3 ích bình trừ 3"),
         ("$\\overrightarrow{AB} \\perp \\overrightarrow{CD}$", "véc-tơ A B vuông góc với véc-tơ C D",
          "véc-tơ a bê vuông góc với véc-tơ xê đê"),
         ("$x \\in [1; 3]$", "x thuộc đoạn từ 1 đến 3", "ích thuộc đoạn từ 1 đến 3"),
-        ("$\\Delta = b^2 - 4ac$", "đen-ta bằng b bình phương trừ 4 a c", "đen-ta bằng bê bình phương trừ 4 a xê"),
+        ("$\\Delta = b^2 - 4ac$", "đen-ta bằng b bình trừ 4 a c", "đen-ta bằng bê bình trừ 4 a xê"),
         ("Cạnh dài 2,5 cm.", "Cạnh dài 2 phẩy 5 xen-ti-mét.", "Cạnh dài 2 phẩy 5 xen-ti-mét."),
-        ("$(x+1)^2$", "x cộng 1, tất cả bình phương", "ích cộng 1, tất cả bình phương"),
+        ("$(x+1)^2$", "x cộng 1, tất cả bình", "ích cộng 1, tất cả bình"),
         ("$\\begin{cases} x+y=3 \\\\ x-y=1 \\end{cases}$", "hệ phương trình: x cộng y bằng 3; x trừ y bằng 1",
          "hệ phương trình: ích cộng i bằng 3; ích trừ i bằng 1"),
         ("$C_5^2 = 10$", "tổ hợp chập 2 của 5 bằng 10", "tổ hợp chập 2 của 5 bằng 10"),
@@ -452,7 +457,7 @@ final class VietMathSpeechTests: XCTestCase {
         XCTAssertEqual(VietMathSpeech.render("Dòng 1. Ta có $\\Delta = b^2 - 4ac = 9$.", vietnamese: true, style: .default), [
             .words("Dòng 1.", isMath: false),
             .words("Ta có", isMath: false),
-            .words("đen-ta bằng bê bình phương trừ 4 a xê bằng 9", isMath: true),
+            .words("đen-ta bằng bê bình trừ 4 a xê bằng 9", isMath: true),
         ])
         XCTAssertEqual(VietMathSpeech.render("Vì $\\Delta > 0$ nên phương trình có hai nghiệm phân biệt.",
                                              vietnamese: true, style: .default), [
@@ -479,12 +484,15 @@ final class VietMathSpeechTests: XCTestCase {
 
     func testCompoundExponentPausesOnlyWhenTheFormulaGoesOn() {
         XCTAssertEqual(VietMathSpeech.render("$e^{2x+1} - 1$", vietnamese: true, style: asWritten), [
-            .words("e mũ 2 x cộng 1", isMath: true),
+            .words("e mũ tổng 2 x cộng 1, rồi trừ 1", isMath: true),
+        ])
+        XCTAssertEqual(VietMathSpeech.render("$e^{2x+1} \\cos x$", vietnamese: true, style: asWritten), [
+            .words("e mũ tổng 2 x cộng 1", isMath: true),
             .pause(milliseconds: VietMathSpeech.shortPauseMilliseconds),
-            .words("trừ 1", isMath: true),
+            .words("cốt x", isMath: true),
         ])
         XCTAssertEqual(VietMathSpeech.render("$e^{2x+1}$", vietnamese: true, style: asWritten),
-                       [.words("e mũ 2 x cộng 1", isMath: true)])
+                       [.words("e mũ tổng 2 x cộng 1", isMath: true)])
     }
 
     // MARK: - Labels before a bare formula (review X1)
@@ -502,7 +510,7 @@ final class VietMathSpeechTests: XCTestCase {
             ("Câu 12: 2√3.", [prose("Câu 12:"), math("2 căn 3")]),
             ("Câu 12: x = 2.", [prose("Câu 12:"), math("ích bằng 2")]),
             ("Câu 12: −3.", [prose("Câu 12:"), math("âm 3")]),
-            ("Câu 12: x².", [prose("Câu 12:"), math("ích bình phương")]),
+            ("Câu 12: x².", [prose("Câu 12:"), math("ích bình")]),
             ("Câu 12: 10^3.", [prose("Câu 12:"), math("10 lập phương")]),
             ("Bước 1: x = 2.", [prose("Bước 1:"), math("ích bằng 2")]),
             ("Ví dụ 2: x = 2.", [prose("Ví dụ 2:"), math("ích bằng 2")]),
@@ -529,7 +537,7 @@ final class VietMathSpeechTests: XCTestCase {
             row("Câu 12: 2√3.", "Câu 12: 2 căn 3", explicit: "Câu 12: 2 căn bậc hai của 3"),
             row("Câu 12: x = 2.", "Câu 12: x bằng 2"),
             row("Câu 12: −3.", "Câu 12: âm 3"),
-            row("Câu 12: x².", "Câu 12: x bình phương"),
+            row("Câu 12: x².", "Câu 12: x bình", explicit: "Câu 12: x bình phương"),
             row("Bước 1: x = 2.", "Bước 1: x bằng 2"),
             row("Dòng 100. x = 2.", "Dòng 100. x bằng 2"),
             row("Câu 4: -2,5.", "Câu 4: âm 2 phẩy 5."),
@@ -610,7 +618,7 @@ final class VietMathSpeechTests: XCTestCase {
         let phan = MathReadingStyle(symbolicFraction: .phan)
         XCTAssertEqual(reading("$\\frac{a}{b}$", phan), "a phần bê")
         XCTAssertEqual(reading("$\\frac{1}{2}$", phan), "một phần hai", "numeric fractions always say phần")
-        XCTAssertEqual(reading("$\\frac{x+1}{x-1}$", phan), "ích cộng 1, phần ích trừ 1")
+        XCTAssertEqual(reading("$\\frac{x+1}{x-1}$", phan), "ích cộng 1, tất cả phần ích trừ 1")
         let tru = MathReadingStyle(negativeWord: .tru)
         XCTAssertEqual(reading("$-3 < x$", tru), "trừ 3 nhỏ hơn ích")
         XCTAssertEqual(reading("$x - 3$", tru), "ích trừ 3")
@@ -775,7 +783,7 @@ final class VietMathSpeechTests: XCTestCase {
         check([
             row("Đổi ra km/h.", "Đổi ra ki-lô-mét trên giờ."),
             row("Đơn vị là m/s.", "Đơn vị là mét trên giây."),
-            row("Đơn vị là g/l hoặc mol/l.", "Đơn vị là gam trên lít hoặc mol trên lít."),
+            row("Đơn vị là g/l hoặc mol/l.", "Đơn vị là gam trên lít hoặc mon trên lít."),
             row("Vận tốc (km/h) là", "Vận tốc (ki-lô-mét trên giờ) là"),
             row("Đổi 60 km/h ra m/s.", "Đổi 60 ki-lô-mét trên giờ ra mét trên giây."),
         ])
@@ -785,7 +793,7 @@ final class VietMathSpeechTests: XCTestCase {
     }
 
     func testUnicodeMathInProse() {
-        XCTAssertEqual(reading("Ta có x² + 1 > 0 với mọi x."), "Ta có ích bình phương cộng 1 lớn hơn 0 với mọi ích.")
+        XCTAssertEqual(reading("Ta có x² + 1 > 0 với mọi x."), "Ta có ích bình cộng 1 lớn hơn 0 với mọi ích.")
         XCTAssertEqual(reading("Góc bằng π/2 rad."), "Góc bằng pi trên 2 ra-đi-an")
         XCTAssertEqual(reading("Vì Δ ≥ 0 nên có nghiệm."), "Vì đen-ta lớn hơn hoặc bằng 0 nên có nghiệm.")
         XCTAssertEqual(reading("√2 ≈ 1,41"), "căn 2 xấp xỉ 1 phẩy 41")

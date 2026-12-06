@@ -1,1 +1,11 @@
 Vendor/** linguist-vendored
+*.pbxproj text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.swift text eol=lf
+*.yml text eol=lf
+*.plist text eol=lf
+*.entitlements text eol=lf
+*.xcconfig* text eol=lf
+Makefile text eol=lf
+.gitattributes text eol=lf

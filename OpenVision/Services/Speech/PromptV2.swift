@@ -1,10 +1,11 @@
 // OpenVision - PromptV2.swift
-// System prompt for answer format v2.1 (PLAN.md §4.2, T4.1): every answer is read aloud through
-// the glasses, so the model writes tagged lines (TYPE + Q / P / L / FINAL / ANSWER) that
-// `AnswerFormat` parses and `ReplyAssembler` turns into speech.
+// System prompt for answer format v2.1 + EssayWireV3 (PLAN.md §4.2, T4.1, v4.0 §3):
+// every answer is read aloud through the glasses, supporting both legacy v2.1 tagged lines
+// (TYPE + Q / P / L / FINAL / ANSWER) and v4.0 delimiter-collision-free EssayWireV3
+// (`@META`, `@OCR`, `@COND`, `@VARS`, `@GIVEN`, `@GOAL`, `@STEP`, `@LINE`, `@HINTS`, `@SAY`,
+// `@TABLE`/`@TROW`/`@TEXTR`/`@TASYM`, `@VERIFY`, `@BOXED`, `@FINAL`, multi-page `CaptureBundle`).
 //
-// Pure Foundation: built on Linux by scripts/swift-local/run.sh and on iOS. Wired into
-// GeminiLiveService.buildSystemPrompt().
+// Pure Foundation: built on Linux by scripts/swift-local/run.sh and on iOS.
 
 import Foundation
 
@@ -66,6 +67,78 @@ enum PromptV2 {
     ANSWER: Each step cuts the remaining search range in half.
     """#
 
+    /// Canonical EssayWireV3 example parsed by `EssayWireV3Parser` (escape-safe & pipe-safe).
+    static let essayWireV3Example = #"""
+    @META|v=3|type=ESSAY|lang=vi|level=thpt|domain=calculus|p=1|label=Bài 1
+    @OCR|conf=0.96|crossed=0|warn=none|latex=\int_0^1 |x^2-x|\,dx
+    @COND|text=$x \in \mathbb{R}$
+    @GIVEN|text=Tính tích phân chứa dấu giá trị tuyệt đối trên đoạn $[0;1]$.
+    @GOAL|text=Xét dấu $x^2-x$ trên $[0;1]$ để phá dấu giá trị tuyệt đối, sau đó lấy nguyên hàm.
+    @STEP|n=1|parent=0|kind=standard|deps=none|text=Phá dấu giá trị tuyệt đối
+    @LINE|id=1.1|em=normal|pause=350|text=Với mọi $x \in [0;1]$, ta có $x^2 - x = x(x-1) \le 0$.
+    @LINE|id=1.2|em=keyResult|pause=450|text=Suy ra $|x^2 - x| = x - x^2$.
+    @HINTS|id=1.2|map=|x^2-x| => abs
+    @SAY|id=1.2|text=Suy ra giá trị tuyệt đối của ích bình trừ ích bằng ích trừ ích bình.
+    @STEP|n=2|parent=0|kind=standard|deps=1|text=Tính tích phân
+    @LINE|id=2.1|em=normal|pause=350|text=Ta được $I = \int_0^1 (x - x^2)\,dx = \left.\left(\frac{x^2}{2} - \frac{x^3}{3}\right)\right|_0^1 = \frac{1}{6}$.
+    @BOXED|latex=$I = \frac{1}{6}$
+    @FINAL|text=Vậy giá trị tích phân là $I = \frac{1}{6}$.
+    """#
+
+    /// EssayWireV3 structured protocol instructions for Vietnamese THPT & University essay math.
+    static func essayWireV3Contract(
+        mathLevel: MathEducationLevel = .auto,
+        pageCount: Int = 1
+    ) -> String {
+        let levelDirective: String
+        switch mathLevel {
+        case .thpt:
+            levelDirective = "Target level: Vietnamese high school (THPT, GDPT 2018). Set level=thpt in @META."
+        case .university:
+            levelDirective = "Target level: Vietnamese university math (Giải tích, Đại số tuyến tính, Xác suất Thống kê, Phương trình vi phân). Set level=university in @META."
+        case .auto:
+            levelDirective = "Detect academic level automatically and set level=thpt or level=university in @META."
+        }
+
+        let multiPageDirective = pageCount > 1
+            ? "MULTI-PAGE CAPTURE BUNDLE: The user attached \(pageCount) ordered pages (Page 1 to Page \(pageCount)). Read and combine ALL pages as one continuous problem set before solving; never ignore later pages."
+            : "If multiple pages are attached in a CaptureBundle, read them in page order as one continuous problem."
+
+        return #"""
+        ESSAYWIRE V3 STRUCTURED PROTOCOL (for rich Vietnamese THPT & University Essay Math):
+        When solving a worked essay problem in EssayWireV3 mode, emit escape-safe tagged lines starting with `@TAG|`.
+        SYNTAX INVARIANT: Any free-text or LaTeX payload (`|text=`, `|latex=`, `|map=`) MUST ALWAYS be the FINAL field on the line so pipes (`|x-1|`, `P(A|B)`, `\|\vec{u}\|`) and backslashes (`\frac`, `\tan`, `\beta`) never collide with delimiters.
+        \#(levelDirective)
+        \#(multiPageDirective)
+
+        Allowed tags:
+        - @META|v=3|type=ESSAY|lang=vi|level=thpt|domain=calculus|p=1|label=Bài 1
+          (type: ESSAY/MCQ/MIXED/OTHER; lang: vi/en; level: thpt/university; domain: general/algebra/calculus/geometryOxyz/linearAlgebra/probability/complex/diffeq)
+        - @OCR|conf=0.96|crossed=0|warn=none|latex=<problem statement>
+        - @COND|text=<domain or condition>
+        - @VARS|map=i => imaginary_unit ;; y => coordinate_y
+        - @GIVEN|text=<short restatement of given data>
+        - @GOAL|text=<1-sentence roadmap of the proof strategy>
+        - @STEP|n=1|parent=0|kind=standard|deps=none|text=<short step heading>
+        - @LINE|id=1.1|em=normal|pause=350|text=<one atomic line, <= 25 words, <= 2 formulas>
+        - @HINTS|id=1.2|map=|A| => det ;; A^{-1} => inverse_matrix
+          (Use @HINTS whenever notation is ambiguous: det vs abs, inverse_matrix vs inverse_function, point vs interval, imaginary_unit, conjugate, complement, mean.)
+        - @SAY|id=1.2|text=<optional natural Vietnamese teacher reading for ultra-rare university notation like tensor products or topology symbols>
+        - Variation table (`bảng biến thiên`) structured records (NEVER use broken ASCII/Markdown art):
+          @TABLE|kind=variation|x=-inf;0;1;+inf|latex=$y = f(x)$
+          @TROW|sign=+|mono=đồng biến|range=(-\infty;0)|from=-\infty|to=2  (use sign=undef for vertical asymptote ||)
+          @TEXTR|kind=cực đại|x=0|y=2
+          @TASYM|text=Tiệm cận đứng $x = 1$, tiệm cận ngang $y = 2$.
+        - @VERIFY|method=sympy_sandbox|passed=true|text=<verification expression>
+        - @BOXED|latex=<final formula>
+        - @FINAL|text=<final spoken conclusion>
+        - @MCQ|n=1|text=A  (or @OTHER|text=... for non-exercise answers)
+
+        Example EssayWireV3 reply:
+        \#(essayWireV3Example)
+        """#
+    }
+
     /// The full system instruction. `now` is written in `timeZone` (the user's); `userPrompt` and
     /// `memories` come from Settings (memories in key order, so the prompt is deterministic).
     static func systemPrompt(
@@ -73,7 +146,10 @@ enum PromptV2 {
         timeZone: TimeZone,
         userPrompt: String,
         memories: [String: String],
-        modeHint: String? = nil
+        modeHint: String? = nil,
+        preferEssayWireV3: Bool = false,
+        mathLevel: MathEducationLevel = .auto,
+        pageCount: Int = 1
     ) -> String {
         let date = ISO8601DateFormatter.string(from: now, timeZone: timeZone, formatOptions: [.withInternetDateTime])
         let capture = AnswerFormat.captureToken
@@ -139,6 +215,12 @@ enum PromptV2 {
 
         The current date and time is \#(date) in the user's local time zone. Base any time on this.
         """#
+
+        if preferEssayWireV3 {
+            prompt += "\n\n" + essayWireV3Contract(mathLevel: mathLevel, pageCount: pageCount)
+        } else if pageCount > 1 {
+            prompt += "\n\nMULTI-PAGE CAPTURE BUNDLE: The user attached \(pageCount) ordered pages (Page 1 to Page \(pageCount)). Read and combine ALL pages in order before answering."
+        }
 
         if let hint = modeHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
             prompt += "\n\n\(hint)"

@@ -1,15 +1,15 @@
 // OpenVision - AnswerFormat.swift
-// Parser for answer format v2.1 (PLAN.md §4.2): a TYPE line, then Q / P / L / FINAL / ANSWER lines.
+// Parser for answer format v2.1 (PLAN.md §4.2, v4.0): a TYPE line, then Q / P / L / FINAL / ANSWER lines.
 //
 // Pure Foundation (no UIKit/AVFoundation, no regular expressions): built on Linux by
 // scripts/swift-local/run.sh and on iOS. Never traps, whatever the model sends.
 //
-// Streaming contract: `completedSections(in:)` only returns sections that can no longer change,
-// so every intermediate result is a prefix (same sections, same order) of `parse(_:).sections`
-// for the finished reply. Tagged Q / P / L / FINAL lines are returned when their line is complete;
-// ANSWER and untagged text are returned sentence by sentence as each sentence completes.
-// `partialAnswer(in:)` adds the answer type as soon as the line that decides it is complete; from
-// then on it is the type `parse(_:)` gives for the finished reply.
+// v4.0 upgrades:
+// - Joins multiline LaTeX environments (`\begin{cases}`, `\begin{aligned}`, `$$...$$`) BEFORE line
+//   classification while preserving the strict streaming prefix invariant.
+// - Preserves variation-table sign/arrow cells (`+`, `-`, `||`, `↗`, `↘`) in Markdown tables.
+// - Adds `stripMathDelimitersForLanguageDetection(_:)` so LaTeX-first `L1:` lines never lock
+//   Vietnamese essays to an English TTS voice.
 
 import Foundation
 
@@ -66,7 +66,7 @@ struct AnswerSection: Equatable, Sendable {
 /// (`AnswerFormat.partialAnswer(in:)`).
 struct ParsedAnswer: Equatable, Sendable {
     /// Decided once, by the first complete line that can decide it: a TYPE line with a known value,
-    /// or else the first tag (Q → MCQ, L / P → ESSAY, FINAL / ANSWER → OTHER). Later lines never
+    /// or else the first tag (Q -> MCQ, L / P -> ESSAY, FINAL / ANSWER -> OTHER). Later lines never
     /// change it, so the type known while streaming is the final type. `.other` when no line decides.
     var type: AnswerType
     /// The value of the TYPE line that decided `type` (nil when the type comes from a tag: no TYPE
@@ -138,6 +138,144 @@ enum AnswerFormat {
 
     static func isTruncated(finishReason: String?) -> Bool {
         finishReason?.uppercased() == maxTokensFinishReason
+    }
+
+    // MARK: - Language detection helper (v4.0 — fixes LaTeX-first English lock §1.1)
+
+    /// Strips delimited math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) and bare LaTeX
+    /// commands (`\Delta`, `\lim`, `\frac`, `\begin{cases}`, etc.) so natural-language detection
+    /// inspects ONLY prose words. Natural text inside `\text{...}` is preserved so Vietnamese
+    /// phrases like `\text{với mọi}` still signal Vietnamese.
+    static func stripMathDelimitersForLanguageDetection(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let spans = MathSpanSplitter.splitDelimited(text)
+        var proseParts: [String] = []
+        for span in spans {
+            switch span {
+            case .prose(let prose):
+                let cleaned = stripBareLatexCommands(prose)
+                if !cleaned.isEmpty { proseParts.append(cleaned) }
+            case .math(let latex):
+                // Preserve only explicit `\text{...}` natural words inside formulas.
+                let extracted = extractTextCommandContents(from: latex)
+                if !extracted.isEmpty { proseParts.append(extracted) }
+            }
+        }
+        return proseParts.joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    /// Pure Foundation language detector using `stripMathDelimitersForLanguageDetection(_:)`.
+    /// Returns `"vi"` or `"en"`; never mistakes LaTeX commands (`\Delta`, `\lim`, `\frac`) for English.
+    static func detectLanguage(
+        sections: [AnswerSection],
+        fallbackQuestion: String = "",
+        defaultVietnamese: Bool = true
+    ) -> String {
+        let joinedProse = stripMathDelimitersForLanguageDetection(sections.map(\.text).joined(separator: " "))
+        if let decided = classifyProseLanguage(joinedProse) {
+            return decided
+        }
+        let questionProse = stripMathDelimitersForLanguageDetection(fallbackQuestion)
+        if let decided = classifyProseLanguage(questionProse) {
+            return decided
+        }
+        return defaultVietnamese ? "vi" : "en"
+    }
+
+    private static let vietnameseDiacriticChars: Set<Character> = Set(
+        "ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ" +
+        "ÁÀẢÃẠẤẦẨẪẬẮẰẲẴẶÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴ"
+    )
+
+    private static func classifyProseLanguage(_ prose: String) -> String? {
+        guard !prose.isEmpty else { return nil }
+        if prose.contains(where: { vietnameseDiacriticChars.contains($0) }) {
+            return "vi"
+        }
+        let words = prose.split(whereSeparator: { !$0.isLetter }).map(String.init)
+        let asciiWords = words.filter { $0.count >= 3 && $0.allSatisfy { $0.isASCII } }
+        guard asciiWords.count >= 2 else { return nil }
+        return "en"
+    }
+
+    private static func extractTextCommandContents(from latex: String) -> String {
+        let chars = Array(latex)
+        let textCmds: Set<String> = ["text", "textrm", "textit", "textbf", "mbox", "textnormal"]
+        var out: [String] = []
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "\\", i + 1 < chars.count, chars[i + 1].isASCII && chars[i + 1].isLetter {
+                var j = i + 1
+                while j < chars.count, chars[j].isASCII && chars[j].isLetter { j += 1 }
+                let cmd = String(chars[(i + 1)..<j])
+                if textCmds.contains(cmd) {
+                    var k = j
+                    while k < chars.count, chars[k].isWhitespace { k += 1 }
+                    if k < chars.count, chars[k] == "{" {
+                        var depth = 1
+                        k += 1
+                        let start = k
+                        while k < chars.count, depth > 0 {
+                            if chars[k] == "\\" { k += 2; continue }
+                            if chars[k] == "{" { depth += 1 }
+                            else if chars[k] == "}" { depth -= 1; if depth == 0 { break } }
+                            k += 1
+                        }
+                        let inner = String(chars[start..<min(k, chars.count)])
+                        if !inner.isEmpty { out.append(inner) }
+                        i = min(k + 1, chars.count)
+                        continue
+                    }
+                }
+                i = j
+                continue
+            }
+            i += 1
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func stripBareLatexCommands(_ prose: String) -> String {
+        let chars = Array(prose)
+        var out: [Character] = []
+        out.reserveCapacity(chars.count)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "\\" {
+                var j = i + 1
+                if j < chars.count, chars[j].isASCII && chars[j].isLetter {
+                    while j < chars.count, chars[j].isASCII && chars[j].isLetter { j += 1 }
+                    let cmd = String(chars[(i + 1)..<j])
+                    // Drop `\begin{env}` / `\end{env}` / `\mathbb{R}` / `\operatorname{...}` argument names.
+                    if ["begin", "end", "mathbb", "mathrm", "mathbf", "mathcal", "operatorname", "color", "label", "tag"].contains(cmd) {
+                        var k = j
+                        while k < chars.count, chars[k].isWhitespace { k += 1 }
+                        if k < chars.count, chars[k] == "{" {
+                            var depth = 1
+                            k += 1
+                            while k < chars.count, depth > 0 {
+                                if chars[k] == "{" { depth += 1 }
+                                else if chars[k] == "}" { depth -= 1 }
+                                k += 1
+                            }
+                            j = k
+                        }
+                    }
+                    out.append(" ")
+                    i = j
+                    continue
+                } else {
+                    out.append(" ")
+                    i = min(i + 2, chars.count)
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return String(out)
     }
 
     /// The notice read after a reply that was cut by `MAX_TOKENS` (PLAN.md §4.2). "giải tiếp" is a
@@ -212,9 +350,9 @@ enum AnswerFormat {
 
     // MARK: - Question answers (MCQ, true/false, short answer)
 
-    /// Normalizes what follows `Qn:`: "?" → unreadable, "a Đ, b S, c Đ, d S" (also D/S, T/F,
-    /// đúng/sai, true/false, unlabeled "Đ S Đ S" or "ĐSĐS") → true/false items, a lone letter →
-    /// choice, anything else → value.
+    /// Normalizes what follows `Qn:`: "?" -> unreadable, "a Đ, b S, c Đ, d S" (also D/S, T/F,
+    /// đúng/sai, true/false, unlabeled "Đ S Đ S" or "ĐSĐS") -> true/false items, a lone letter ->
+    /// choice, anything else -> value.
     static func questionAnswer(from text: String) -> AnswerSection.QuestionAnswer {
         var answer = text.trimmingCharacters(in: .whitespacesAndNewlines)
         while answer.last == "." { answer.removeLast() }
@@ -250,8 +388,6 @@ enum AnswerFormat {
                 }
                 items.append(.init(label: label, isTrue: isTrue))
             }
-            // A single pair with a bare "D" verdict is more likely two options ("A, D") — unless the
-            // tokens also read as unlabeled verdicts ("D S" = Đ, S), handled below.
             if !items.isEmpty && !(items.count == 1 && (tokens[1].lowercased() == "d" || verdict(tokens[0]) != nil)) {
                 return items
             }
@@ -321,7 +457,9 @@ enum AnswerFormat {
         func take(_ end: Int) {
             guard start < end else { return }
             let sentence = String(chars[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if sentence.contains(where: { $0.isLetter || $0.isNumber }) { result.append(sentence) }
+            if sentence.contains(where: { $0.isLetter || $0.isNumber || variationTableSymbols.contains($0) }) {
+                result.append(sentence)
+            }
             start = end
         }
 
@@ -353,6 +491,84 @@ enum AnswerFormat {
         return label.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
+    // MARK: - Logical line assembly (multiline LaTeX environments)
+
+    private struct LogicalLine {
+        let text: String
+        let isComplete: Bool
+    }
+
+    /// Joins physical lines that sit inside an open LaTeX environment (`\begin{cases}...\end{cases}`,
+    /// `\begin{aligned}...\end{aligned}`, matrices, etc.) so multiline systems are never shattered
+    /// across lines. Preserves the strict streaming prefix invariant: an unclosed environment stays
+    /// `isComplete == false` while streaming (`isFinal == false`).
+    private static func logicalLines(in raw: String, isFinal: Bool) -> [LogicalLine] {
+        let physical = raw.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
+        var out: [LogicalLine] = []
+        var buffer = ""
+        var envDepth = 0
+        var hasBuffer = false
+
+        for (idx, sub) in physical.enumerated() {
+            let line = String(sub)
+            let physicalComplete = isFinal || idx < physical.count - 1
+
+            if hasBuffer {
+                buffer += " " + line.trimmingCharacters(in: .whitespaces)
+            } else {
+                buffer = line
+                hasBuffer = true
+            }
+
+            let delta = environmentDepthDelta(in: line)
+            envDepth = max(0, envDepth + delta)
+
+            if envDepth == 0 {
+                out.append(LogicalLine(text: buffer, isComplete: physicalComplete))
+                buffer = ""
+                hasBuffer = false
+            } else if idx == physical.count - 1 {
+                out.append(LogicalLine(text: buffer, isComplete: isFinal))
+                buffer = ""
+                hasBuffer = false
+            }
+        }
+        return out
+    }
+
+    /// Net change in `\begin{...}` minus `\end{...}` depth on a single line.
+    private static func environmentDepthDelta(in line: String) -> Int {
+        guard line.contains("\\begin{") || line.contains("\\end{") else { return 0 }
+        let chars = Array(line)
+        var delta = 0
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "\\" {
+                if matchesLiteral("\\begin{", in: chars, at: i) {
+                    delta += 1
+                    i += 7
+                    continue
+                }
+                if matchesLiteral("\\end{", in: chars, at: i) {
+                    delta -= 1
+                    i += 5
+                    continue
+                }
+            }
+            i += 1
+        }
+        return delta
+    }
+
+    private static func matchesLiteral(_ literal: String, in chars: [Character], at start: Int) -> Bool {
+        let target = Array(literal)
+        guard start + target.count <= chars.count else { return false }
+        for offset in 0..<target.count {
+            if chars[start + offset] != target[offset] { return false }
+        }
+        return true
+    }
+
     // MARK: - Scanner
 
     private enum Tag: Equatable {
@@ -378,9 +594,6 @@ enum AnswerFormat {
         var declaredType: AnswerType?
         var requestsCapture = false
 
-        /// Only the first complete TYPE line with a known value, or else the first complete tag
-        /// line, decides the type. A streamed reply therefore shows its final type early, and the
-        /// type never changes (a later TYPE line or other kinds of tags do not make it MIXED).
         mutating func decideType(_ decided: AnswerType, declared: Bool) {
             guard type == nil else { return }
             type = decided
@@ -392,7 +605,7 @@ enum AnswerFormat {
     /// classified as a prefix and nothing that could change is emitted.
     private static func scan(_ raw: String, isFinal: Bool) -> ScanResult {
         var result = ScanResult()
-        let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
+        let lines = logicalLines(in: raw, isFinal: isFinal)
         var pending: Tag?          // Q / P / L / FINAL with nothing after it: content on the next line
         var sawContent = false     // a line other than TYPE was seen ([[CAPTURE]] must come first)
 
@@ -412,9 +625,9 @@ enum AnswerFormat {
             }
         }
 
-        lineLoop: for (index, line) in lines.enumerated() {
-            let isComplete = isFinal || index < lines.count - 1
-            let lineClass = classify(Array(line), isComplete: isComplete)
+        lineLoop: for logical in lines {
+            let isComplete = logical.isComplete
+            let lineClass = classify(Array(logical.text), isComplete: isComplete)
 
             if !sawContent {
                 var probe: String?
@@ -489,8 +702,8 @@ enum AnswerFormat {
         }
     }
 
-    /// The type a tag implies when no TYPE line came before it (PLAN.md §4.2): Q → MCQ,
-    /// L / P → ESSAY, anything else → OTHER.
+    /// The type a tag implies when no TYPE line came before it (PLAN.md §4.2): Q -> MCQ,
+    /// L / P -> ESSAY, anything else -> OTHER.
     private static func inferredType(from tag: Tag) -> AnswerType {
         switch tag {
         case .question: return .mcq
@@ -501,8 +714,6 @@ enum AnswerFormat {
 
     // MARK: - Content cleaning
 
-    /// Removes protocol tokens and markdown bold, collapses runs of spaces. Leading space is trimmed,
-    /// trailing space is kept (a sentence boundary needs the space after its terminator).
     private static func clean(_ content: String) -> String {
         var text = content
         for token in [endToken, captureToken] {
@@ -521,7 +732,6 @@ enum AnswerFormat {
         return collapsed
     }
 
-    /// Content of a complete Q / P / L / FINAL line: cleaned, trimmed, stray emphasis stars removed.
     private static func cleanTagged(_ content: String) -> String {
         clean(content).trimmingCharacters(in: CharacterSet(charactersIn: "* ").union(.whitespacesAndNewlines))
     }
@@ -555,6 +765,9 @@ enum AnswerFormat {
 
     /// Markdown that may come before a tag: bullets, headings, quotes, bold, invisible characters.
     private static let leadingDecorations: Set<Character> = ["-", "*", "#", "•", ">", "+", "_", "–", "—", "·", "\u{FEFF}", "\u{200B}"]
+
+    /// Mathematical sign & monotonicity symbols preserved in Markdown variation tables (`bảng biến thiên`).
+    private static let variationTableSymbols: Set<Character> = ["+", "-", "−", "↗", "↘", "↑", "↓", "∞", "‖"]
 
     private static func classify(_ chars: [Character], isComplete: Bool) -> LineClass {
         let n = chars.count
@@ -681,7 +894,6 @@ enum AnswerFormat {
         } else if spec.numbered && ch == ")" {
             contentStart = i + 1
         } else if spec.numbered && (ch == "." || ch == "-" || ch == "–" || ch == "—") {
-            // "Q1. A", "Q1 - A"; not "Q1.5" or "Q1-A".
             if i + 1 < n {
                 guard c[i + 1].isWhitespace else { return labelled ? .tag(tag, contentStart: i) : .failed }
             } else if !isComplete {
@@ -699,8 +911,6 @@ enum AnswerFormat {
         return .tag(tag, contentStart: contentStart)
     }
 
-    /// Bullet, heading, quote and bold markers at the start of untagged text. A minus sign that is
-    /// part of the text ("-3 < x") stays.
     private static func markdownPrefixEnd(_ c: [Character]) -> Int {
         let n = c.count
         let bullets: Set<Character> = ["-", "*", "•", "+", ">", "–", "—", "·"]
@@ -722,19 +932,64 @@ enum AnswerFormat {
         return i
     }
 
+    /// Parses a Markdown table row (`| a | b |`), preserving variation-table cells (`+`, `-`, `||`, `↗`, `↘`).
+    private static func parseMarkdownTableCells(_ line: String) -> [String] {
+        // Strip outer leading and trailing `|`, then walk carefully so `||` inside a cell stays intact.
+        let inner = String(line.dropFirst().dropLast())
+        let chars = Array(inner)
+        var cells: [String] = []
+        var current = ""
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "|" {
+                // `||` surrounded by whitespace (or at cell boundary) is a variation-table undefined bar, NOT two delimiters.
+                if i + 1 < chars.count && chars[i + 1] == "|" {
+                    let trimmedCur = current.trimmingCharacters(in: .whitespaces)
+                    if trimmedCur.isEmpty {
+                        current += "||"
+                        i += 2
+                        continue
+                    }
+                }
+                let cell = current.trimmingCharacters(in: .whitespaces)
+                if !cell.isEmpty { cells.append(cell) }
+                current = ""
+                i += 1
+            } else {
+                current.append(chars[i])
+                i += 1
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty { cells.append(tail) }
+        return cells
+    }
+
+    private static func isMarkdownTableSeparatorCell(_ cell: String) -> Bool {
+        guard cell.contains("-") else { return false }
+        let trimmed = cell.trimmingCharacters(in: .whitespaces)
+        // A single "-" is a minus sign in a variation table, NOT a markdown separator (`---`, `:---:`, `--`).
+        if trimmed == "-" { return false }
+        return trimmed.allSatisfy { $0 == "-" || $0 == ":" }
+    }
+
+    private static func isReadableTableCell(_ cell: String) -> Bool {
+        if cell == "||" { return true }
+        return cell.contains(where: { $0.isLetter || $0.isNumber || variationTableSymbols.contains($0) })
+    }
+
     private static func plain(_ chars: [Character], isComplete: Bool) -> LineClass {
         let start = markdownPrefixEnd(chars)
         let body = start < chars.count ? String(chars[start...]) : ""
         if body.first == "`" || body.first == "|" {
-            // Code fences and table rows are only judged once the line is complete.
             guard isComplete else { return .undecided }
             let line = body.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("```") { return .skip }
             if line.count >= 2, line.hasPrefix("|"), line.hasSuffix("|") {
-                let cells = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
+                let cells = parseMarkdownTableCells(line)
                 if cells.count >= 2 {
-                    let readable = cells.filter { cell in cell.contains(where: { $0.isLetter || $0.isNumber }) }
+                    if cells.allSatisfy(isMarkdownTableSeparatorCell) { return .skip }
+                    let readable = cells.filter(isReadableTableCell)
                     return readable.isEmpty ? .skip : .plain(readable.joined(separator: ", "))
                 }
             }

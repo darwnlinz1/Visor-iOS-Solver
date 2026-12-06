@@ -3,7 +3,28 @@
 // and background history flushing.
 
 import SwiftUI
+import UIKit
 import MWDATCore
+
+@MainActor
+private final class BackgroundFlushToken {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(named name: String) {
+        taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard taskID != .invalid else { return }
+        let id = taskID
+        taskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+}
 
 @main
 struct OpenVisionApp: App {
@@ -48,23 +69,37 @@ struct OpenVisionApp: App {
             Group {
                 if hasCompletedOnboarding {
                     MainTabView()
-                        .environmentObject(settingsManager)
-                        .environmentObject(glassesManager)
-                        .environmentObject(conversationManager)
                 } else {
                     OnboardingView(hasCompletedOnboarding: $hasCompletedOnboarding)
                 }
             }
+            .environmentObject(settingsManager)
+            .environmentObject(glassesManager)
+            .environmentObject(conversationManager)
             .preferredColorScheme(.dark)
             .onOpenURL { url in
                 handleURL(url)
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background {
-                    settingsManager.saveNow()
-                    Task { await conversationManager.flushPendingSaves() }
+                if phase == .background || phase == .inactive {
+                    flushStateForBackgroundTransition(phase: phase)
                 }
             }
+        }
+    }
+
+    // MARK: - Background Persistence
+
+    @MainActor
+    private func flushStateForBackgroundTransition(phase: ScenePhase) {
+        settingsManager.saveNow()
+        let manager = conversationManager
+        let token = BackgroundFlushToken()
+        let taskName = phase == .background ? "OpenVision.BackgroundFlush" : "OpenVision.InactiveFlush"
+        token.begin(named: taskName)
+        Task { @MainActor in
+            defer { token.end() }
+            await manager.flushPendingSaves()
         }
     }
 

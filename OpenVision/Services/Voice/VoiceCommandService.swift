@@ -1,6 +1,7 @@
 // OpenVision - VoiceCommandService.swift
-// Wake word detection, on-device speech recognition, reading voice controls, and media-reset recovery
-// (PLAN.md §4.4, T5.3, T8.1–T8.3). Preserves Lesson 1 (single shared mic tap) and Lesson 3 (Vietnamese variants).
+// Wake word detection, iOS 26 SpeechAnalyzer / on-device speech recognition, 6s Hold-PTT offline commands,
+// reading voice controls, and media-reset recovery (v4.0 A-03, A-06).
+// Preserves Lesson 1 (single shared mic tap) and Lesson 3 (Vietnamese phonetic wake word variants).
 
 import Foundation
 import Speech
@@ -47,6 +48,29 @@ final class VoiceCaptureTracker: @unchecked Sendable {
     }
 }
 
+/// Thread-safe swappable sink for the live `SFSpeechAudioBufferRecognitionRequest` so
+/// `softResetRecognitionTask()` can clear the transcript buffer WITHOUT tearing down the
+/// `AVAudioEngine` tap or creating a 1-second stabilization blind spot (`A-06`).
+private final class ActiveRecognitionSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentRequest: SFSpeechAudioBufferRecognitionRequest?
+
+    func replace(with request: SFSpeechAudioBufferRecognitionRequest?) -> SFSpeechAudioBufferRecognitionRequest? {
+        lock.lock()
+        let previous = currentRequest
+        currentRequest = request
+        lock.unlock()
+        return previous
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        let req = currentRequest
+        lock.unlock()
+        req?.append(buffer)
+    }
+}
+
 @MainActor
 final class VoiceCommandService: ObservableObject {
     // MARK: - Singleton
@@ -60,6 +84,8 @@ final class VoiceCommandService: ObservableObject {
     @Published var currentTranscription: String = ""
     @Published var authorizationStatus: SFSpeechRecognizerAuthorizationStatus = .notDetermined
     @Published private(set) var isOnDeviceRecognition: Bool = false
+    @Published private(set) var isPTTActive: Bool = false
+    @Published private(set) var offlineSpeechWarning: String?
 
     enum ListeningState: Equatable {
         case idle
@@ -80,6 +106,7 @@ final class VoiceCommandService: ObservableObject {
     var onStopCommand: (() -> Void)?
     var onCommandCaptured: ((String) -> Void)?
     var onReadingCommand: ((ReadingCommand) -> Void)?
+    var onHealthCheckCommand: (() -> Void)?
     var onInterruption: (() -> Void)?
     var onConversationTimeout: (() -> Void)?
 
@@ -90,10 +117,12 @@ final class VoiceCommandService: ObservableObject {
     var isPausedOrWaitingForNext: (() -> Bool)?
     var shouldSuppressConversationTimeout: (() -> Bool)?
 
-    // MARK: - Speech Recognition
+    // MARK: - Speech Recognition (Legacy SFSpeechRecognizer + iOS 26 OnDeviceSpeechEngine)
 
     private var loggedOnDeviceLocales: Set<String> = []
     private var cachedRecognizer: (identifier: String, recognizer: SFSpeechRecognizer?)?
+    private let activeRequestSink = ActiveRecognitionSink()
+    let onDeviceSpeechEngine = OnDeviceSpeechEngine()
 
     private var speechRecognizer: SFSpeechRecognizer? {
         let identifier = Self.recognitionLocaleIdentifier(SettingsManager.shared.settings.recognitionLanguage)
@@ -101,9 +130,14 @@ final class VoiceCommandService: ObservableObject {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: identifier)) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
         cachedRecognizer = (identifier, recognizer)
         let supportsOnDevice = recognizer?.supportsOnDeviceRecognition ?? false
-        isOnDeviceRecognition = supportsOnDevice
+        isOnDeviceRecognition = supportsOnDevice || onDeviceSpeechEngine.isStrictlyOnDevice
         if loggedOnDeviceLocales.insert(identifier).inserted {
             AppLog.info(.voice, "Speech recognizer locale: \(identifier) (on-device: \(supportsOnDevice ? "yes" : "server"))")
+            if !supportsOnDevice {
+                offlineSpeechWarning = "Chưa tải gói giọng nói offline (\(identifier)). Mở Cài đặt iPhone → Đọc chính tả để tải Tiếng Việt."
+            } else {
+                offlineSpeechWarning = nil
+            }
         }
         return recognizer
     }
@@ -118,6 +152,9 @@ final class VoiceCommandService: ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognitionGeneration = 0
+    private var pttTimeoutTask: Task<Void, Never>?
+    private var pttCompletion: (() -> Void)?
+    private var tapInstalled = false
 
     // MARK: - Audio Engine
 
@@ -128,7 +165,7 @@ final class VoiceCommandService: ObservableObject {
     private let minRestartInterval: TimeInterval = 0.6
 
     var isRecognitionHealthy: Bool {
-        isListening && recognitionTask != nil && (audioEngine?.isRunning ?? false)
+        isListening && (recognitionTask != nil || onDeviceSpeechEngine.isRunning) && (audioEngine?.isRunning ?? false)
     }
 
     // MARK: - Timers & VAD
@@ -177,22 +214,25 @@ final class VoiceCommandService: ObservableObject {
         return false
     }
 
-    // MARK: - Wake Word Variations & Stripping (T8.3 / B12 cleaned; Lesson 3 preserved)
+    // MARK: - Wake Word Variations & Stripping (A-06 tightened; all 4 Lesson 3 variants preserved)
 
     static let wakeWordVariations: [String] = [
         // English
         "ok vision", "okay vision", "o.k. vision", "o k vision",
-        "hey vision", "hi vision", "oak vision",
-        // Vietnamese phonetic transcriptions
+        "hey vision", "hi vision",
+        // Vietnamese phonetic transcriptions (Lesson 3 required invariants)
         "ô kê vi dơn", "ô kê vi giừn", "ô kê vision",
         "ok vi dơn", "ok vi giừn",
-        "ốc vi dơn", "ốc vi giừn",
-        "ê vi dơn",
         "vi dơn", "vi giừn",
         "oke vision", "oke vi dơn", "oke vi giừn"
     ]
 
-    private static func normalizeForWakeWordMatching(_ text: String) -> String {
+    /// Short 2-syllable phonetic variants require strict word-boundary matching to eliminate false positives.
+    private static let boundaryOnlyVariants: Set<String> = [
+        "vi dơn", "vi giừn"
+    ]
+
+    private nonisolated static func normalizeForWakeWordMatching(_ text: String) -> String {
         let stripped = text.lowercased().replacingOccurrences(
             of: #"[,\.\!\?;:–—\-]+"#,
             with: " ",
@@ -201,6 +241,14 @@ final class VoiceCommandService: ObservableObject {
         return stripped
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func matchesVariant(_ variant: String, in normalized: String, rawLower: String) -> Bool {
+        if boundaryOnlyVariants.contains(variant) {
+            let padded = " " + normalized + " "
+            return padded.contains(" " + variant + " ")
+        }
+        return rawLower.contains(variant) || normalized.contains(variant)
     }
 
     static func stripWakeWord(from text: String, defaultWakeWord: String) -> String {
@@ -230,11 +278,41 @@ final class VoiceCommandService: ObservableObject {
         return text.trimmingCharacters(in: .whitespaces)
     }
 
+    /// Matches stop intent strictly on `command` (text AFTER the wake word — fixes A-06 echo false stops).
+    nonisolated static func isStopPhrase(_ command: String) -> Bool {
+        let lower = normalizeForWakeWordMatching(command)
+        guard !lower.isEmpty else { return false }
+        if lower.contains("video") || lower.contains("stream") { return false }
+        let words = lower.split(separator: " ")
+        guard words.count <= 4 else { return false }
+        let stopPhrases: Set<String> = [
+            "stop", "be quiet", "shut up", "silence", "quiet", "enough", "cancel",
+            "dừng lại", "dung lai", "thôi", "thoi", "dừng", "dung", "dừng đi", "dung di", "thôi đi", "thoi di"
+        ]
+        if stopPhrases.contains(lower) { return true }
+        return stopPhrases.contains { phrase in
+            (" " + lower + " ").contains(" " + phrase + " ")
+        }
+    }
+
+    nonisolated static func isHealthCheckPhrase(_ command: String) -> Bool {
+        let lower = normalizeForWakeWordMatching(command)
+        guard !lower.isEmpty else { return false }
+        let triggers = [
+            "kiểm tra kết nối", "kiem tra ket noi",
+            "kiểm tra mạng", "kiem tra mang",
+            "kiểm tra kính", "kiem tra kinh",
+            "check connection", "health check", "connection check"
+        ]
+        return triggers.contains { lower.contains($0) }
+    }
+
     // MARK: - Initialization
 
     private init() {
         authorizationStatus = SFSpeechRecognizer.authorizationStatus()
         setupSpeechDetector()
+        setupOnDeviceSpeechEngine()
     }
 
     func syncAuthorizationStatus() {
@@ -252,6 +330,15 @@ final class VoiceCommandService: ObservableObject {
             self?.handleSpeechEnded()
         }
         Task { await speechDetector.start() }
+    }
+
+    private func setupOnDeviceSpeechEngine() {
+        onDeviceSpeechEngine.onOfflineCapabilityWarning = { [weak self] warning in
+            self?.offlineSpeechWarning = warning
+        }
+        onDeviceSpeechEngine.onTranscript = { [weak self] event in
+            self?.handleOnDevicePTTTranscript(event)
+        }
     }
 
     private func handleSpeechEnded() {
@@ -287,10 +374,20 @@ final class VoiceCommandService: ObservableObject {
         }
     }
 
+    /// Immediately pauses active voice recognition when iOS audio interruption (`.began` call / Siri) arrives (`A-04`).
+    func pauseForAudioInterruption() {
+        guard isListening || isPTTActive else { return }
+        AppLog.warning(.voice, "Pausing VoiceCommandService due to audio interruption (.began)")
+        stopPTTWindow()
+        stopListening()
+        onInterruption?()
+    }
+
     /// Rebuilds the dead AVAudioEngine cleanly if `mediaserverd` resets while listening.
     func handleMediaServicesReset() {
         let wasListening = isListening
         let previousState = state
+        stopPTTWindow()
         stopListening()
         guard wasListening else { return }
         AppLog.warning(.voice, "Rebuilding VoiceCommandService after mediaServicesWereReset (previousState=\(previousState))")
@@ -308,6 +405,105 @@ final class VoiceCommandService: ObservableObject {
                 AppLog.error(.voice, "Failed to restart VoiceCommandService after mediaServicesWereReset: \(error.localizedDescription)")
             }
         }
+    }
+
+    // MARK: - 6-Second Offline Hold-PTT Window (v4.0 §3C / A-03)
+
+    /// Opens a brief offline push-to-talk command window (default 6s) using iOS 26 `SpeechAnalyzer`
+    /// (`OnDeviceSpeechEngine`) or on-device `SFSpeechRecognizer`, then automatically closes and invokes `onFinished`.
+    func startPTTWindow(seconds: TimeInterval = 6.0, onFinished: (() -> Void)? = nil) {
+        stopPTTWindow()
+        pttCompletion = onFinished
+        isPTTActive = true
+        currentTranscription = ""
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let locale = Self.recognitionLocaleIdentifier(SettingsManager.shared.settings.recognitionLanguage)
+            let phrases = Self.commandContextualStrings(wakeWord: self.wakeWord)
+
+            if !self.isListening {
+                do {
+                    try self.startListening()
+                } catch {
+                    AppLog.warning(.voice, "PTT window could not start audio engine: \(error.localizedDescription)")
+                    self.stopPTTWindow()
+                    return
+                }
+            }
+
+            let startedEngine = await self.onDeviceSpeechEngine.start(
+                localeIdentifier: locale,
+                contextualPhrases: phrases
+            )
+            self.isOnDeviceRecognition = self.onDeviceSpeechEngine.isStrictlyOnDevice || (self.speechRecognizer?.supportsOnDeviceRecognition ?? false)
+            AppLog.info(.voice, "PTT offline command window active (\(Int(seconds))s, engine=\(self.onDeviceSpeechEngine.activeEngineName), started=\(startedEngine))")
+
+            self.pttTimeoutTask?.cancel()
+            self.pttTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(1.0, seconds) * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.isPTTActive else { return }
+                let captured = self.currentTranscription.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.stopPTTWindow()
+                if !captured.isEmpty {
+                    self.dispatchPTTTranscript(captured, isFinal: true)
+                }
+            }
+        }
+    }
+
+    func stopPTTWindow() {
+        pttTimeoutTask?.cancel()
+        pttTimeoutTask = nil
+        let wasActive = isPTTActive
+        isPTTActive = false
+        let completion = pttCompletion
+        pttCompletion = nil
+
+        if onDeviceSpeechEngine.isRunning {
+            Task { @MainActor [weak self] in
+                await self?.onDeviceSpeechEngine.stop()
+            }
+        }
+        if wasActive {
+            completion?()
+        }
+    }
+
+    private func handleOnDevicePTTTranscript(_ event: OnDeviceTranscriptEvent) {
+        guard isPTTActive else { return }
+        let cleaned = Self.stripWakeWord(from: event.text, defaultWakeWord: wakeWord)
+        currentTranscription = cleaned
+        guard !cleaned.isEmpty else { return }
+
+        if dispatchPTTTranscript(cleaned, isFinal: event.isFinal) {
+            stopPTTWindow()
+        }
+    }
+
+    @discardableResult
+    private func dispatchPTTTranscript(_ text: String, isFinal: Bool) -> Bool {
+        if Self.isHealthCheckPhrase(text) {
+            AppLog.info(.voice, "PTT recognized health check command")
+            onHealthCheckCommand?()
+            return true
+        }
+        if let readingCmd = ReadingCommand.parse(text) {
+            AppLog.info(.voice, "PTT recognized offline reading command: \(readingCmd)")
+            onReadingCommand?(readingCmd)
+            return true
+        }
+        if Self.isStopPhrase(text) {
+            AppLog.info(.voice, "PTT recognized stop command")
+            onStopCommand?()
+            return true
+        }
+        if isFinal {
+            AppLog.info(.voice, "PTT captured free-form command (\(text.count) chars)")
+            onCommandCaptured?(text)
+            return true
+        }
+        return false
     }
 
     // MARK: - Start / Stop
@@ -329,12 +525,10 @@ final class VoiceCommandService: ObservableObject {
 
         state = isWakeWordEnabled ? .idle : .listening
 
-        recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
-        guard let recognitionRequest else {
-            throw VoiceCommandError.requestCreationFailed
-        }
-
-        configureRecognitionRequest(recognitionRequest)
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        configureRecognitionRequest(request)
+        recognitionRequest = request
+        _ = activeRequestSink.replace(with: request)
 
         let inputNode = audioEngine.inputNode
         inputNode.removeTap(onBus: 0)
@@ -342,6 +536,7 @@ final class VoiceCommandService: ObservableObject {
 
         guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
             AppLog.warning(.voice, "Input unavailable (format \(recordingFormat.sampleRate)Hz/\(recordingFormat.channelCount)ch) — skipping listen")
+            _ = activeRequestSink.replace(with: nil)
             self.recognitionRequest = nil
             self.audioEngine = nil
             throw VoiceCommandError.audioEngineUnavailable
@@ -349,21 +544,29 @@ final class VoiceCommandService: ObservableObject {
 
         markRouteChange()
         let detector = speechDetector
+        let sink = activeRequestSink
+        let offlineEngine = onDeviceSpeechEngine
         if let reason = OVCatchException({
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
                 if let self, self.isInStabilizationWindow() && Self.isSilentOrZeroBuffer(buffer) {
                     return
                 }
-                recognitionRequest.append(buffer)
+                if offlineEngine.isRunning {
+                    offlineEngine.appendAudioBuffer(buffer)
+                } else {
+                    sink.append(buffer)
+                }
                 detector.feed(buffer)
                 SessionRecorder.shared.appendMicAudio(buffer)
             }
         }) {
             AppLog.error(.voice, "installTap failed: \(reason)")
+            _ = activeRequestSink.replace(with: nil)
             self.recognitionRequest = nil
             self.audioEngine = nil
             throw VoiceCommandError.audioEngineUnavailable
         }
+        tapInstalled = true
 
         audioEngine.prepare()
         do {
@@ -374,20 +577,14 @@ final class VoiceCommandService: ObservableObject {
         } catch {
             AppLog.error(.voice, "Failed to start audio engine: \(error.localizedDescription)")
             audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+            _ = activeRequestSink.replace(with: nil)
             self.recognitionRequest = nil
             self.audioEngine = nil
             throw VoiceCommandError.audioEngineUnavailable
         }
 
-        recognitionGeneration += 1
-        let generation = recognitionGeneration
-        recognitionTask = speechRecognizer?.recognitionTask(with: recognitionRequest) { [weak self] result, error in
-            Task { @MainActor in
-                guard let self, generation == self.recognitionGeneration else { return }
-                self.handleRecognitionResult(result: result, error: error)
-                self.restartIfRecognizerEnded(result: result, error: error)
-            }
-        }
+        startRecognitionTask(for: request)
 
         isListening = true
         consecutiveRestartFailures = 0
@@ -395,29 +592,44 @@ final class VoiceCommandService: ObservableObject {
         AppLog.info(.voice, "Started listening - audio engine running (state=\(state), onDevice=\(isOnDeviceRecognition))")
     }
 
-    private func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
-        request.shouldReportPartialResults = true
-        let supportsOnDevice = speechRecognizer?.supportsOnDeviceRecognition ?? false
-        isOnDeviceRecognition = supportsOnDevice
-        if supportsOnDevice {
-            request.requiresOnDeviceRecognition = true
+    private func startRecognitionTask(for request: SFSpeechAudioBufferRecognitionRequest) {
+        recognitionGeneration += 1
+        let generation = recognitionGeneration
+        recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self, generation == self.recognitionGeneration else { return }
+                self.handleRecognitionResult(result: result, error: error)
+                self.restartIfRecognizerEnded(result: result, error: error)
+            }
         }
-        request.taskHint = (state == .listening || state == .conversationMode) ? .dictation : .search
+    }
 
+    private static func commandContextualStrings(wakeWord: String) -> [String] {
         var phrases = [
             "Ok Vision", "Okay Vision", "Hey Vision", "Vision",
             "ô kê vi dơn", "ô kê vi giừn", "ô kê vision",
             "ok vi dơn", "ok vi giừn",
-            "ốc vi dơn", "ốc vi giừn",
-            "ê vi dơn", "vi dơn", "vi giừn",
+            "vi dơn", "vi giừn",
             "oke vision", "oke vi dơn", "oke vi giừn",
             "tạm dừng", "tiếp tục", "tiếp", "đọc lại", "dòng tiếp", "dòng trước",
-            "câu tiếp", "câu trước", "chậm lại", "nhanh lên", "dừng lại", "thôi", "dừng",
+            "bước tiếp", "bước trước", "đọc lại bước", "đọc bảng biến thiên", "đánh vần vế phải",
+            "kiểm tra kết nối", "câu tiếp", "câu trước", "chậm lại", "nhanh lên", "dừng lại", "thôi", "dừng",
             "chụp ảnh", "giải bài này", "giải tiếp", "tính cái này", "bài toán"
         ]
         let trimmedWake = wakeWord.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedWake.isEmpty { phrases.insert(trimmedWake, at: 0) }
-        request.contextualStrings = phrases
+        return phrases
+    }
+
+    private func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
+        request.shouldReportPartialResults = true
+        let supportsOnDevice = speechRecognizer?.supportsOnDeviceRecognition ?? false
+        isOnDeviceRecognition = supportsOnDevice || onDeviceSpeechEngine.isStrictlyOnDevice
+        if supportsOnDevice {
+            request.requiresOnDeviceRecognition = true
+        }
+        request.taskHint = (state == .listening || state == .conversationMode) ? .dictation : .search
+        request.contextualStrings = Self.commandContextualStrings(wakeWord: wakeWord)
     }
 
     func refreshSettings(isSessionActive: Bool) {
@@ -433,14 +645,16 @@ final class VoiceCommandService: ObservableObject {
         if !isWakeWordEnabled && state == .idle {
             state = .listening
         }
-        restartRecognition()
+        softResetRecognitionTask()
     }
 
+    /// Resets the recognition transcript buffer between reading segments WITHOUT tearing down the mic tap
+    /// or creating a 1-second stabilization blind spot (`A-06`).
     func resetBufferForNewSegment() {
-        guard isListening, state == .processing else { return }
+        guard isListening, state == .processing, !isPTTActive else { return }
         guard Date().timeIntervalSince(lastRecognizerRestart) >= minRestartInterval else { return }
         lastRecognizerRestart = Date()
-        restartRecognition()
+        softResetRecognitionTask()
     }
 
     private func needsAlwaysOnRecognizer() -> Bool {
@@ -454,7 +668,7 @@ final class VoiceCommandService: ObservableObject {
 
     private func restartIfRecognizerEnded(result: SFSpeechRecognitionResult?, error: Error?) {
         let ended = (error != nil) || (result?.isFinal ?? false)
-        guard ended, isListening, needsAlwaysOnRecognizer() else { return }
+        guard ended, isListening, !isPTTActive, needsAlwaysOnRecognizer() else { return }
         if let error {
             AppLog.debug(.voice, "Recognizer ended (\(error.localizedDescription)) — scheduling relaunch")
         }
@@ -468,9 +682,9 @@ final class VoiceCommandService: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.wakeWordRestartScheduled = false
-            guard self.isListening, self.needsAlwaysOnRecognizer() else { return }
+            guard self.isListening, !self.isPTTActive, self.needsAlwaysOnRecognizer() else { return }
             self.lastRecognizerRestart = Date()
-            self.restartRecognition()
+            self.softResetRecognitionTask()
         }
     }
 
@@ -487,13 +701,27 @@ final class VoiceCommandService: ObservableObject {
     }
 
     func stopListening() {
+        pttTimeoutTask?.cancel()
+        pttTimeoutTask = nil
+        isPTTActive = false
+        pttCompletion = nil
+
         recognitionGeneration += 1
         recognitionTask?.cancel()
         recognitionTask = nil
+        let previous = activeRequestSink.replace(with: nil)
+        previous?.endAudio()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
 
+        if onDeviceSpeechEngine.isRunning {
+            Task { @MainActor [weak self] in
+                await self?.onDeviceSpeechEngine.stop()
+            }
+        }
+
         audioEngine?.inputNode.removeTap(onBus: 0)
+        tapInstalled = false
         audioEngine?.stop()
         audioEngine = nil
 
@@ -513,11 +741,11 @@ final class VoiceCommandService: ObservableObject {
     }
 
     func enterConversationMode() {
-        // T8.2: update state BEFORE restartRecognition so taskHint switches to `.dictation`.
+        // T8.2: update state BEFORE reset so taskHint switches to `.dictation`.
         state = .conversationMode
         hasSpokenThisTurn = false
         currentTranscription = ""
-        restartRecognition()
+        softResetRecognitionTask()
         startConversationTimeout()
         AppLog.info(.voice, "Entered conversation mode")
     }
@@ -533,21 +761,49 @@ final class VoiceCommandService: ObservableObject {
         hasSpokenThisTurn = false
     }
 
-    private func restartRecognition() {
+    /// Fast, zero-blind-spot recognition reset (`A-06`): keeps the live `AVAudioEngine` tap intact
+    /// whenever the engine is running, falling back to full engine recovery only if it actually stopped.
+    private func softResetRecognitionTask() {
+        guard isListening else { return }
+
+        guard let audioEngine else {
+            handleRestartFailure("audioEngine is nil")
+            return
+        }
+
+        if !audioEngine.isRunning || !tapInstalled {
+            restartRecognitionEngineAndTap()
+            return
+        }
+
+        recognitionGeneration += 1
+        recognitionTask?.cancel()
+        recognitionTask = nil
+
+        let newRequest = SFSpeechAudioBufferRecognitionRequest()
+        configureRecognitionRequest(newRequest)
+        let oldRequest = activeRequestSink.replace(with: newRequest)
+        oldRequest?.endAudio()
+        recognitionRequest = newRequest
+
+        consecutiveRestartFailures = 0
+        startRecognitionTask(for: newRequest)
+        AppLog.debug(.voice, "Soft-reset recognition task in place (zero tap reinstall blind spot)")
+        MetricsCollector.shared.count("recognition_restart")
+    }
+
+    private func restartRecognitionEngineAndTap() {
         guard isListening else { return }
 
         recognitionGeneration += 1
         recognitionTask?.cancel()
         recognitionTask = nil
-        recognitionRequest?.endAudio()
+        let oldRequest = activeRequestSink.replace(with: nil)
+        oldRequest?.endAudio()
         recognitionRequest = nil
 
         audioEngine?.inputNode.removeTap(onBus: 0)
-
-        recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
-        guard let recognitionRequest else { return }
-
-        configureRecognitionRequest(recognitionRequest)
+        tapInstalled = false
 
         guard let audioEngine else {
             handleRestartFailure("audioEngine is nil")
@@ -561,7 +817,6 @@ final class VoiceCommandService: ObservableObject {
                 AppLog.info(.voice, "Engine had stopped (route change) — restarted in place")
             } catch {
                 AppLog.error(.voice, "Engine restart failed: \(error.localizedDescription)")
-                self.recognitionRequest = nil
                 handleRestartFailure("audioEngine.start threw: \(error.localizedDescription)")
                 return
             }
@@ -572,42 +827,46 @@ final class VoiceCommandService: ObservableObject {
         let recordingFormat = inputNode.outputFormat(forBus: 0)
 
         guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
-            self.recognitionRequest = nil
             handleRestartFailure("input format unavailable (\(recordingFormat.sampleRate)Hz/\(recordingFormat.channelCount)ch)")
             return
         }
 
+        let newRequest = SFSpeechAudioBufferRecognitionRequest()
+        configureRecognitionRequest(newRequest)
+        recognitionRequest = newRequest
+        _ = activeRequestSink.replace(with: newRequest)
+
         markRouteChange()
         speechDetector.reset()
         let detector = speechDetector
+        let sink = activeRequestSink
+        let offlineEngine = onDeviceSpeechEngine
         if let reason = OVCatchException({
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
                 if let self, self.isInStabilizationWindow() && Self.isSilentOrZeroBuffer(buffer) {
                     return
                 }
-                recognitionRequest.append(buffer)
+                if offlineEngine.isRunning {
+                    offlineEngine.appendAudioBuffer(buffer)
+                } else {
+                    sink.append(buffer)
+                }
                 detector.feed(buffer)
                 SessionRecorder.shared.appendMicAudio(buffer)
             }
         }) {
             AppLog.error(.voice, "installTap (reinstall) failed: \(reason)")
+            _ = activeRequestSink.replace(with: nil)
             self.recognitionRequest = nil
             handleRestartFailure("installTap exception: \(reason)")
             return
         }
+        tapInstalled = true
 
         consecutiveRestartFailures = 0
-        recognitionGeneration += 1
-        let generation = recognitionGeneration
-        recognitionTask = speechRecognizer?.recognitionTask(with: recognitionRequest) { [weak self] result, error in
-            Task { @MainActor in
-                guard let self, generation == self.recognitionGeneration else { return }
-                self.handleRecognitionResult(result: result, error: error)
-                self.restartIfRecognizerEnded(result: result, error: error)
-            }
-        }
+        startRecognitionTask(for: newRequest)
 
-        AppLog.debug(.voice, "Restarted recognition (cleared buffer)")
+        AppLog.debug(.voice, "Restarted audio engine and recognition tap")
         MetricsCollector.shared.count("recognition_restart")
     }
 
@@ -617,7 +876,7 @@ final class VoiceCommandService: ObservableObject {
         silenceTimer?.invalidate(); silenceTimer = nil
         conversationTimeoutTimer?.invalidate(); conversationTimeoutTimer = nil
         hasSpokenThisTurn = false
-        restartRecognition()
+        softResetRecognitionTask()
         AppLog.info(.voice, "Exited conversation mode")
     }
 
@@ -652,7 +911,7 @@ final class VoiceCommandService: ObservableObject {
     // MARK: - Recognition Handling
 
     private func handleRecognitionResult(result: SFSpeechRecognitionResult?, error: Error?) {
-        guard isListening else { return }
+        guard isListening, !isPTTActive else { return }
 
         guard let result else {
             if let error {
@@ -680,6 +939,16 @@ final class VoiceCommandService: ObservableObject {
             let command = Self.stripWakeWord(from: transcription, defaultWakeWord: wakeWord)
             currentTranscription = command
 
+            if Self.isHealthCheckPhrase(command) {
+                AppLog.info(.voice, "Recognized health check voice command")
+                currentTranscription = ""
+                hasSpokenThisTurn = false
+                silenceTimer?.invalidate(); silenceTimer = nil
+                softResetRecognitionTask()
+                onHealthCheckCommand?()
+                return
+            }
+
             if command.count > 3 {
                 hasSpokenThisTurn = true
                 conversationTimeoutTimer?.invalidate()
@@ -695,11 +964,18 @@ final class VoiceCommandService: ObservableObject {
             // Paused or dictation waitingForNext: app is silent, bare reading commands work WITHOUT wake word.
             if isPausedOrWaitingForNext?() == true {
                 let candidate = Self.stripWakeWord(from: transcription, defaultWakeWord: wakeWord)
+                if Self.isHealthCheckPhrase(candidate) {
+                    AppLog.info(.voice, "Bare health check command while silent")
+                    currentTranscription = ""
+                    onHealthCheckCommand?()
+                    softResetRecognitionTask()
+                    return
+                }
                 if let readingCmd = ReadingCommand.parse(candidate) {
                     AppLog.info(.voice, "Bare reading command while silent: \(readingCmd)")
                     currentTranscription = ""
                     onReadingCommand?(readingCmd)
-                    restartRecognition()
+                    softResetRecognitionTask()
                     return
                 }
             }
@@ -709,24 +985,35 @@ final class VoiceCommandService: ObservableObject {
                 let command = extractCommandAfterWakeWord(transcription, allowAnywhere: true)
                 guard !command.isEmpty else { return }
 
+                if Self.isHealthCheckPhrase(command) {
+                    AppLog.info(.voice, "Wake-word health check command")
+                    currentTranscription = ""
+                    hasSpokenThisTurn = false
+                    silenceTimer?.invalidate(); silenceTimer = nil
+                    onHealthCheckCommand?()
+                    softResetRecognitionTask()
+                    return
+                }
+
                 if let readingCmd = ReadingCommand.parse(command) {
                     AppLog.info(.voice, "Wake-word reading command: \(readingCmd)")
                     currentTranscription = ""
                     hasSpokenThisTurn = false
                     silenceTimer?.invalidate(); silenceTimer = nil
                     onReadingCommand?(readingCmd)
-                    restartRecognition()
+                    softResetRecognitionTask()
                     return
                 }
 
-                if isStopPhrase(transcription) {
+                // A-06: Match stop phrases ONLY on `command` (text AFTER wake word, never echoed TTS before it!).
+                if Self.isStopPhrase(command) {
                     AppLog.info(.voice, "Stop phrase during TTS — halting")
                     onStopCommand?()
                     currentTranscription = ""
                     hasSpokenThisTurn = false
                     silenceTimer?.invalidate(); silenceTimer = nil
                     state = isWakeWordEnabled ? .idle : .listening
-                    restartRecognition()
+                    softResetRecognitionTask()
                     return
                 }
 
@@ -748,17 +1035,6 @@ final class VoiceCommandService: ObservableObject {
         }
     }
 
-    private func isStopPhrase(_ text: String) -> Bool {
-        guard detectWakeWord(in: text, bypassCooldown: true) else { return false }
-        let lower = text.lowercased()
-        if lower.contains("video") || lower.contains("stream") { return false }
-        let stopWords = [
-            "stop", "be quiet", "shut up", "silence", "quiet", "enough", "cancel",
-            "dừng lại", "thôi", "dừng", "dừng đi", "thôi đi"
-        ]
-        return stopWords.contains { lower.contains($0) }
-    }
-
     private func detectWakeWord(in text: String, bypassCooldown: Bool = false) -> Bool {
         guard bypassCooldown || !wakeWordCooldownActive else { return false }
 
@@ -774,7 +1050,7 @@ final class VoiceCommandService: ObservableObject {
             variations.insert(wakeWordNorm, at: 0)
         }
 
-        let detected = variations.contains { lowercased.contains($0) || normalized.contains($0) }
+        let detected = variations.contains { Self.matchesVariant($0, in: normalized, rawLower: lowercased) }
         if detected {
             AppLog.debug(.voice, "Detected wake word in: '\(text)'", sensitive: true)
         }
@@ -838,7 +1114,7 @@ final class VoiceCommandService: ObservableObject {
         vadCommitPending = false
         currentTranscription = ""
 
-        restartRecognition()
+        softResetRecognitionTask()
         onCommandCaptured?(command)
     }
 

@@ -1,22 +1,15 @@
 // OpenVision - SessionRecorder.swift
 // Records the glasses point-of-view (video) plus the phone microphone (audio) into a single
-// .mp4 and saves it to the Photos library — for demo clips of "what I'm looking at and the
-// answer I'm getting back."
+// .mp4 and saves it to the Photos library (v4.0 C-05 concurrency-hardened, Lesson 1 preserved).
 //
 // Design notes:
 //  • Video comes from the glasses stream as CMSampleBuffers (see GlassesManager.onVideoSampleBuffer),
 //    muxed straight into an AVAssetWriter — no re-encode of the pixels beyond H.264.
-//  • Audio comes from THIS service's OWN AVAudioEngine mic tap, deliberately independent of
-//    AudioCaptureService / the realtime backends (in live-video mode those own the mic, so we
-//    can't rely on them). Because the audio session is `.playAndRecord` + `.defaultToSpeaker`,
-//    the AI's spoken (TTS) reply plays out the speaker and the mic picks it up — so the recording
-//    contains the scene sound AND the assistant's answer, "as experienced".
-//      Tradeoffs (acceptable for demo clips): speaker-captured audio is roomy, not studio-clean;
-//      if TTS is routed to a Bluetooth headset it won't be captured; Bluetooth adds slight AV lag.
+//  • Audio reuses VoiceCommandService's single shared mic tap via `appendMicAudio` /
+//    `isSharingVoiceCommandTap` (Lesson 1) with a guarded fallback engine only when needed.
 //  • Both tracks are timestamped on ONE host clock so they stay in sync.
-//
-// All AVAssetWriter mutation happens on a private serial queue; video frames arrive on the main
-// actor and audio buffers on the audio render thread, so both are hopped onto that queue.
+//  • All AVAssetWriter mutation happens on a private serial queue; mutable audio converters and
+//    fallback engine state are explicitly lock-protected for SWIFT_STRICT_CONCURRENCY = targeted.
 
 import Foundation
 import AVFoundation
@@ -35,17 +28,18 @@ enum RecorderError: LocalizedError {
     }
 }
 
-final class SessionRecorder: ObservableObject {
+final class SessionRecorder: ObservableObject, @unchecked Sendable {
 
     static let shared = SessionRecorder()
 
     /// Whether a recording is currently in progress (published on the main thread for the UI).
     @Published private(set) var isRecording = false
 
-    /// Thread-safe mirror for Core Audio render threads and `writerQueue` (fixes P1-7 data race).
+    /// Thread-safe mirror for Core Audio render threads and `writerQueue` (fixes P1-7 / C-05 data races).
     private let stateLock = NSLock()
     private var _isRecordingAtomic = false
     private var _isSharingTapAtomic = false
+    private var _onFinished: ((URL?) -> Void)?
 
     private var isRecordingSafe: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _isRecordingAtomic }
@@ -53,7 +47,10 @@ final class SessionRecorder: ObservableObject {
     }
 
     /// Called on the main thread after `stop()` finishes, with the saved asset URL (or nil on failure).
-    var onFinished: ((URL?) -> Void)?
+    var onFinished: ((URL?) -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onFinished }
+        set { stateLock.lock(); _onFinished = newValue; stateLock.unlock() }
+    }
 
     // MARK: - Writer state (touched only on `writerQueue`)
 
@@ -64,29 +61,14 @@ final class SessionRecorder: ObservableObject {
     private var audioInput: AVAssetWriterInput?
 
     // MARK: - Playback (AI voice) track state — touched only on `writerQueue`
-    //
-    // The assistant's spoken reply is captured DIGITALLY (taps on the playback engines' mixer
-    // nodes forward their buffers here) into a second audio track, because the acoustic path
-    // (speaker → room → mic) buries it under ambient noise. At stop, the tracks are merged with
-    // the mic ducked while the assistant speaks.
 
     private var playbackInput: AVAssetWriterInput?
-    /// End PTS of the last playback sample written. Playback audio is sparse (only while the
-    /// assistant speaks) but an audio track's samples are laid out contiguously — gaps must be
-    /// filled with silence or everything after a gap plays early and drifts out of sync.
     private var playbackCursor: CMTime = .zero
-    /// Time ranges (writer timeline) where the assistant was speaking — drives mic ducking.
     private var speechIntervals: [CMTimeRange] = []
     private var didCapturePlayback = false
-    /// Keeps the playback track continuously silence-filled to within ~1 s of "now". Without it
-    /// the first audible buffer of a reply had to backfill the entire recording-so-far in one
-    /// burst; the realtime input throttled mid-burst and the reply's first ~second was dropped —
-    /// heard as the roomy mic version of the assistant's voice before the clean track "kicks in".
     private var silencePump: DispatchSourceTimer?
 
     private let hostClock = CMClockGetHostTimeClock()
-    /// Host time of the first video frame; the writer session starts at .zero, everything else is
-    /// stamped relative to this. `nil` until the first video frame creates the writer.
     private var sessionStart: CMTime?
     private var outputURL: URL?
     private var finished = false
@@ -99,28 +81,25 @@ final class SessionRecorder: ObservableObject {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _isSharingTapAtomic }
         set { stateLock.lock(); _isSharingTapAtomic = newValue; stateLock.unlock() }
     }
+
     private let micConvertLock = NSLock()
     private var micConverter: AVAudioConverter?
     private var micSourceFormat: AVAudioFormat?
+    private var fallbackAudioConverter: AVAudioConverter?
+
+    private let engineLock = NSLock()
+    private var audioEngine = AVAudioEngine()
+    private var configObserver: NSObjectProtocol?
 
     private var isVoiceCommandCapturing: Bool {
         VoiceCaptureTracker.shared.get()
     }
 
-    /// Recreated (not just restarted) on every mic re-arm: a stopped engine keeps reporting the
-    /// pre-route-change input format, and installing a tap with that stale format fails forever.
-    private var audioEngine = AVAudioEngine()
-    private var audioConverter: AVAudioConverter?
-    private var configObserver: NSObjectProtocol?
-
-    /// Converter for playback (AI voice) buffers. Sources differ (Kokoro: 24 kHz mono; realtime
-    /// backends: device-rate stereo) and may interleave, so it's rebuilt when the format changes.
-    /// Guarded by `playbackConvertLock` — tap callbacks arrive on each engine's render thread.
     private var playbackConverter: AVAudioConverter?
     private var playbackSourceFormat: AVAudioFormat?
     private let playbackConvertLock = NSLock()
-    /// Canonical output format we feed to the writer: mono Int16, 44.1kHz — trivial to package as
-    /// a CMSampleBuffer and fine for AAC transcode.
+
+    /// Canonical output format we feed to the writer: mono Int16, 44.1kHz.
     private let audioOutFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                                sampleRate: 44_100,
                                                channels: 1,
@@ -131,7 +110,6 @@ final class SessionRecorder: ObservableObject {
     // MARK: - Public API
 
     /// Begin recording. Video frames must then be forwarded via `appendVideoSampleBuffer(_:)`.
-    /// The writer is created lazily on the first video frame (once we know the pixel dimensions).
     func start() throws {
         guard !isRecordingSafe else { return }
 
@@ -156,6 +134,7 @@ final class SessionRecorder: ObservableObject {
             self.finished = false
             self.videoFrameCount = 0
         }
+
         playbackConvertLock.lock()
         playbackConverter = nil
         playbackSourceFormat = nil
@@ -164,17 +143,16 @@ final class SessionRecorder: ObservableObject {
         micConvertLock.lock()
         micConverter = nil
         micSourceFormat = nil
+        fallbackAudioConverter = nil
         micConvertLock.unlock()
 
         try startMic()
         isRecordingSafe = true
 
-        if Thread.isMainThread {
+        DispatchQueue.main.async {
             self.isRecording = true
-        } else {
-            DispatchQueue.main.async { self.isRecording = true }
         }
-        NSLog("[Recorder] Started → %@", url.lastPathComponent)
+        AppLog.info(.audio, "[Recorder] Started -> \(url.lastPathComponent)")
     }
 
     /// Stop recording, finalize the file, and save it to Photos. `onFinished` fires on the main
@@ -187,23 +165,15 @@ final class SessionRecorder: ObservableObject {
         if isSharingVoiceCommandTap {
             isSharingVoiceCommandTap = false
         } else {
-            if let observer = configObserver {
-                NotificationCenter.default.removeObserver(observer)
-                configObserver = nil
-            }
-            audioEngine.inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
+            teardownFallbackEngine()
         }
 
-        if Thread.isMainThread {
+        DispatchQueue.main.async {
             self.isRecording = false
-        } else {
-            DispatchQueue.main.async { self.isRecording = false }
         }
 
         writerQueue.async {
             guard let writer = self.writer, !self.finished else {
-                // Nothing was ever written (e.g. no frames arrived) — report failure cleanly.
                 self.finish(url: nil)
                 return
             }
@@ -213,40 +183,51 @@ final class SessionRecorder: ObservableObject {
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
             self.playbackInput?.markAsFinished()
-            // Snapshot on the writer queue — the finishWriting completion runs elsewhere.
             let intervals = self.didCapturePlayback ? self.speechIntervals : []
+            let savedURL = self.outputURL
             writer.finishWriting {
-                if writer.status == .completed, let url = self.outputURL {
+                if writer.status == .completed, let url = savedURL {
                     if intervals.isEmpty {
-                        // No assistant speech captured — nothing to merge, ship the raw file.
                         self.saveToPhotos(url)
                     } else {
                         Task { await self.mergeAndSave(rawURL: url, speechIntervals: intervals) }
                     }
                 } else {
-                    NSLog("[Recorder] finishWriting failed: %@", String(describing: writer.error))
+                    AppLog.error(.audio, "[Recorder] finishWriting failed: \(String(describing: writer.error))")
                     self.finish(url: nil)
                 }
             }
         }
     }
 
-    // MARK: - Merge (mic + AI voice → one track, mic ducked while the assistant speaks)
+    private func teardownFallbackEngine() {
+        engineLock.lock()
+        let observer = configObserver
+        configObserver = nil
+        let engine = audioEngine
+        engineLock.unlock()
 
-    /// Combine the raw file's three tracks (video, mic, assistant voice) into a single shareable
-    /// .mp4. The export mixes both audio tracks into one; an AVAudioMix ducks the mic to 25%
-    /// while the assistant speaks so its digitally-captured voice reads clearly over ambient
-    /// noise (and over its own faint acoustic echo picked up by the mic). Falls back to the raw
-    /// file on any failure — that still has the mic track, matching pre-merge behavior.
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+
+        micConvertLock.lock()
+        fallbackAudioConverter = nil
+        micConvertLock.unlock()
+    }
+
+    // MARK: - Merge (mic + AI voice -> one track, mic ducked while the assistant speaks)
+
     private func mergeAndSave(rawURL: URL, speechIntervals: [CMTimeRange]) async {
         let asset = AVURLAsset(url: rawURL)
         do {
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
             let duration = try await asset.load(.duration)
-            // Writer add-order: [0] mic, [1] assistant voice.
             guard let videoTrack = videoTracks.first, audioTracks.count >= 2 else {
-                NSLog("[Recorder] Merge skipped — unexpected track layout")
+                AppLog.info(.audio, "[Recorder] Merge skipped — unexpected track layout")
                 saveToPhotos(rawURL)
                 return
             }
@@ -273,7 +254,6 @@ final class SessionRecorder: ObservableObject {
                                           of: voiceTrack, at: .zero)
             compVideo.preferredTransform = try await videoTrack.load(.preferredTransform)
 
-            // Duck the mic during assistant speech: quick 0.15 s ramps in and out.
             let micParams = AVMutableAudioMixInputParameters(track: compMic)
             let ramp = CMTime(seconds: 0.15, preferredTimescale: 600)
             for interval in speechIntervals {
@@ -298,11 +278,11 @@ final class SessionRecorder: ObservableObject {
             let mergedURL = rawURL.deletingPathExtension().appendingPathExtension("merged.mp4")
             try? FileManager.default.removeItem(at: mergedURL)
             try await export.export(to: mergedURL, as: .mp4)
-            NSLog("[Recorder] Merged %d speech interval(s) — mic ducked", speechIntervals.count)
+            AppLog.info(.audio, "[Recorder] Merged \(speechIntervals.count) speech interval(s) — mic ducked")
             try? FileManager.default.removeItem(at: rawURL)
             saveToPhotos(mergedURL)
         } catch {
-            NSLog("[Recorder] Merge failed (%@) — saving raw recording", error.localizedDescription)
+            AppLog.warning(.audio, "[Recorder] Merge failed (\(error.localizedDescription)) — saving raw recording")
             saveToPhotos(rawURL)
         }
     }
@@ -328,33 +308,27 @@ final class SessionRecorder: ObservableObject {
         let pts = CMTimeSubtract(now, start)
         adaptor.append(pixelBuffer, withPresentationTime: pts)
 
-        // Memory telemetry (~every 5 s at 30 fps): recording + live vision runs near the jetsam
-        // ceiling, and a SIGKILL leaves no crash log — this trail in the console is the evidence.
         videoFrameCount += 1
         if videoFrameCount % 150 == 0 {
             let availableMB = os_proc_available_memory() / (1024 * 1024)
-            NSLog("[Recorder] jetsam headroom: %d MB", availableMB)
+            AppLog.debug(.audio, "[Recorder] jetsam headroom: \(availableMB) MB")
         }
     }
 
     private func createWriter(firstPixelBuffer: CVPixelBuffer, firstFrameTime: CMTime) {
         guard let url = outputURL,
               let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else {
-            NSLog("[Recorder] Failed to create AVAssetWriter")
+            AppLog.error(.audio, "[Recorder] Failed to create AVAssetWriter")
             return
         }
 
         let width = CVPixelBufferGetWidth(firstPixelBuffer)
         let height = CVPixelBufferGetHeight(firstPixelBuffer)
 
-        // Video input (H.264).
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            // Explicit bitrate: the default is stingy for a moving handheld/head-mounted POV.
-            // ~4 Mbps at 504×896 keeps encode artifacts out of the quality budget (the BT stream
-            // itself is the ceiling).
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: 4_000_000,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
@@ -369,7 +343,6 @@ final class SessionRecorder: ObservableObject {
                                                            sourcePixelBufferAttributes: srcAttrs)
         if writer.canAdd(vInput) { writer.add(vInput) }
 
-        // Audio input (AAC).
         let audioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 44_100,
@@ -380,15 +353,12 @@ final class SessionRecorder: ObservableObject {
         aInput.expectsMediaDataInRealTime = true
         if writer.canAdd(aInput) { writer.add(aInput) }
 
-        // Second audio track: the assistant's voice, captured digitally from the playback engines.
-        // Added unconditionally (an empty track is harmless and skipped at merge time). Track
-        // order matters: mic is added first, playback second — the merge step relies on it.
         let pInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
         pInput.expectsMediaDataInRealTime = true
         if writer.canAdd(pInput) { writer.add(pInput) }
 
         guard writer.startWriting() else {
-            NSLog("[Recorder] startWriting failed: %@", String(describing: writer.error))
+            AppLog.error(.audio, "[Recorder] startWriting failed: \(String(describing: writer.error))")
             return
         }
         writer.startSession(atSourceTime: .zero)
@@ -400,24 +370,15 @@ final class SessionRecorder: ObservableObject {
         self.playbackInput = pInput
         self.sessionStart = firstFrameTime
         startSilencePump()
-        NSLog("[Recorder] Writer ready (%dx%d)", width, height)
+        AppLog.info(.audio, "[Recorder] Writer ready (\(width)x\(height))")
     }
 
     // MARK: - Playback audio (AI voice, captured digitally)
 
-    /// Forward a buffer the app is PLAYING (the assistant's voice) into the recording. Called from
-    /// playback engines' mixer taps on their render threads; cheap no-op when not recording.
-    /// `when` is the tap's timestamp — used for precise alignment when valid.
     func appendPlaybackAudio(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime?) {
         guard isRecordingSafe, buffer.frameLength > 0 else { return }
-
-        // Mixer taps run continuously while their engine runs, emitting silence between replies.
-        // Only audible content counts — otherwise "assistant speaking" would span the whole
-        // session and the mic would stay ducked. (~-54 dBFS threshold; gaps the gate creates are
-        // silence-filled on append, and >0.5 s gaps split the ducking intervals — both desired.)
         guard peakLevel(of: buffer) > 0.002 else { return }
 
-        // Prefer the render timestamp (mach host time, same timebase as our host clock).
         let time: CMTime
         if let when, when.isHostTimeValid {
             time = CMClockMakeHostTimeFromSystemUnits(when.hostTime)
@@ -453,12 +414,6 @@ final class SessionRecorder: ObservableObject {
         }
     }
 
-    /// Fill the playback track with silence from the cursor up to `pts`, in ≤1 s chunks.
-    /// Audio samples are laid out contiguously in the track regardless of PTS gaps, so a sparse
-    /// track (assistant speaks at 0:30 and 1:10) would compact and drift without this.
-    /// Appending while !isReadyForMoreMediaData is an uncaught NSException → crash (hit in
-    /// testing), so readiness is re-checked before EVERY append. Returns true when the gap is
-    /// fully closed (≤60 ms remaining). Must run on `writerQueue`.
     @discardableResult
     private func fillSilence(upTo pts: CMTime, input: AVAssetWriterInput) -> Bool {
         var gap = CMTimeSubtract(pts, playbackCursor)
@@ -467,7 +422,7 @@ final class SessionRecorder: ObservableObject {
             let chunkSeconds = min(gap.seconds, 1.0)
             let frames = AVAudioFrameCount(chunkSeconds * audioOutFormat.sampleRate)
             guard let silence = AVAudioPCMBuffer(pcmFormat: audioOutFormat, frameCapacity: frames) else { return false }
-            silence.frameLength = frames   // buffer memory is zero-initialized → silence
+            silence.frameLength = frames
             guard let sample = makeAudioSampleBuffer(silence, pts: playbackCursor) else { return false }
             input.append(sample)
             playbackCursor = CMTimeAdd(playbackCursor,
@@ -477,9 +432,6 @@ final class SessionRecorder: ObservableObject {
         return true
     }
 
-    /// Start the timer that keeps the playback track silence-filled to within ~1 s of "now".
-    /// Runs on `writerQueue`; the 1 s lag stays safely behind in-flight audible buffers (tap
-    /// latency is tens of ms) so real audio is never pre-empted by silence.
     private func startSilencePump() {
         let timer = DispatchSource.makeTimerSource(queue: writerQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
@@ -496,7 +448,6 @@ final class SessionRecorder: ObservableObject {
         silencePump = timer
     }
 
-    /// Peak absolute sample value across channels (0 for unsupported formats — treated as silence).
     private func peakLevel(of buffer: AVAudioPCMBuffer) -> Float {
         guard let channels = buffer.floatChannelData else { return 0 }
         let frames = Int(buffer.frameLength)
@@ -516,13 +467,8 @@ final class SessionRecorder: ObservableObject {
 
         var pts = CMTimeSubtract(time, start)
         if pts < .zero { pts = .zero }
-        // Never write backwards: overlapping/jittered arrivals snap to the cursor.
         if pts < playbackCursor { pts = playbackCursor }
 
-        // Close any remaining gap since the last sample. The silence pump keeps this small
-        // (~≤1.5 s), so a reply's onset appends immediately instead of stalling behind a large
-        // backfill. If the writer momentarily throttles anyway, drop this buffer WITHOUT
-        // advancing the cursor — the next callback re-fills, keeping the timeline aligned.
         guard fillSilence(upTo: pts, input: input),
               input.isReadyForMoreMediaData,
               let sample = makeAudioSampleBuffer(buffer, pts: playbackCursor) else { return }
@@ -530,8 +476,6 @@ final class SessionRecorder: ObservableObject {
         let duration = CMTime(value: CMTimeValue(buffer.frameLength), timescale: 44_100)
         let end = CMTimeAdd(playbackCursor, duration)
 
-        // Track when the assistant is speaking (merge adjacent buffers into one interval when the
-        // gap is < 0.5 s) — this drives mic ducking at merge time.
         if var last = speechIntervals.last,
            CMTimeSubtract(playbackCursor, last.end).seconds < 0.5 {
             last.duration = CMTimeSubtract(end, last.start)
@@ -543,7 +487,7 @@ final class SessionRecorder: ObservableObject {
         didCapturePlayback = true
     }
 
-    // MARK: - Audio (Shared Tap or Standalone Engine)
+    // MARK: - Audio (Shared Tap or Standalone Engine — Lesson 1 Preserved)
 
     /// Receives live microphone buffers shared from VoiceCommandService to prevent running
     /// a conflicting second AVAudioEngine on bus 0.
@@ -580,7 +524,10 @@ final class SessionRecorder: ObservableObject {
             return buffer
         }
         micConvertLock.unlock()
-        if let convError { NSLog("[Recorder] mic audio convert error: %@", convError); return }
+        if let convError {
+            AppLog.warning(.audio, "[Recorder] mic audio convert error: \(convError.localizedDescription)")
+            return
+        }
         guard outBuffer.frameLength > 0 else { return }
 
         writerQueue.async {
@@ -592,56 +539,59 @@ final class SessionRecorder: ObservableObject {
     func switchToSharedMic() {
         guard isRecordingSafe, !isSharingVoiceCommandTap else { return }
         isSharingVoiceCommandTap = true
-        if let observer = configObserver {
-            NotificationCenter.default.removeObserver(observer)
-            configObserver = nil
-        }
-        audioEngine.inputNode.removeTap(onBus: 0)
-        audioEngine.stop()
-        NSLog("[Recorder] Transitioned to shared VoiceCommandService mic tap")
+        teardownFallbackEngine()
+        AppLog.info(.audio, "[Recorder] Transitioned to shared VoiceCommandService mic tap")
     }
 
     private func startMic() throws {
         // VoiceCommandService already taps the mic and forwards buffers via appendMicAudio.
-        // Starting a second AVAudioEngine on the same microphone crashes or deadlocks CoreAudio.
         isSharingVoiceCommandTap = true
         if !isVoiceCommandCapturing {
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 try? VoiceCommandService.shared.startListening()
             }
         }
-        NSLog("[Recorder] Using shared microphone tap from VoiceCommandService — secondary AVAudioEngine disabled to prevent deadlock")
+        AppLog.info(.audio, "[Recorder] Using shared microphone tap from VoiceCommandService")
     }
 
-    /// Observe configuration changes on the CURRENT engine instance. Must be re-registered every
-    /// time the engine is recreated, since the notification is delivered per engine object.
     private func registerConfigObserver() {
-        if let observer = configObserver { NotificationCenter.default.removeObserver(observer) }
-        // When another audio consumer (e.g. a live-video backend) starts or the route changes, the
-        // shared input is reconfigured and our engine silently stops delivering buffers. Re-arm the
-        // tap on the new format so recording keeps capturing audio through that transition.
-        configObserver = NotificationCenter.default.addObserver(
+        engineLock.lock()
+        let oldObserver = configObserver
+        let engine = audioEngine
+        engineLock.unlock()
+
+        if let oldObserver {
+            NotificationCenter.default.removeObserver(oldObserver)
+        }
+
+        let newObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
-            object: audioEngine, queue: .main) { [weak self] _ in
+            object: engine, queue: .main) { [weak self] _ in
                 self?.restartMicAfterConfigChange()
         }
+
+        engineLock.lock()
+        configObserver = newObserver
+        engineLock.unlock()
     }
 
     private func installMicTap() throws {
-        let input = audioEngine.inputNode
-        input.removeTap(onBus: 0)   // defensive: never install over an existing tap
+        engineLock.lock()
+        let engine = audioEngine
+        engineLock.unlock()
+
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
         let nativeFormat = input.outputFormat(forBus: 0)
 
-        // During a route transition the input can briefly report a dead (0 Hz) or stale format.
         guard nativeFormat.sampleRate > 0, nativeFormat.channelCount > 0 else {
             throw RecorderError.inputUnavailable
         }
-        audioConverter = AVAudioConverter(from: nativeFormat, to: audioOutFormat)
 
-        // installTap throws an ObjC exception (uncatchable from Swift) on a format mismatch —
-        // which DOES happen when a route change (e.g. TTS starting on the glasses' HFP route)
-        // lands between reading `nativeFormat` and installing. Catch it like VoiceCommandService
-        // does and surface it as a Swift error so the caller can retry after the route settles.
+        micConvertLock.lock()
+        fallbackAudioConverter = AVAudioConverter(from: nativeFormat, to: audioOutFormat)
+        micConvertLock.unlock()
+
         if let reason = OVCatchException({ [weak self] in
             input.installTap(onBus: 0, bufferSize: 1024, format: nativeFormat) { buffer, _ in
                 self?.handleMic(buffer)
@@ -649,25 +599,19 @@ final class SessionRecorder: ObservableObject {
         }) {
             throw RecorderError.tapFailed(reason)
         }
-        audioEngine.prepare()
-        try audioEngine.start()
+        engine.prepare()
+        try engine.start()
     }
 
     private func restartMicAfterConfigChange() {
         guard isRecordingSafe, !isSharingVoiceCommandTap else { return }
         if isVoiceCommandCapturing {
             isSharingVoiceCommandTap = true
-            audioEngine.inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
-            NSLog("[Recorder] Switched to shared VoiceCommandService tap on config change")
+            teardownFallbackEngine()
+            AppLog.info(.audio, "[Recorder] Switched to shared VoiceCommandService tap on config change")
             return
         }
-        // The engine stops itself on a configuration change; rebuild the tap on the new input
-        // format and restart. Don't re-arm immediately — installing a tap mid-transition is what
-        // crashed with a format-mismatch exception. Wait for the route to settle, then retry a
-        // few times. A short audio gap at the transition is expected and acceptable.
-        audioEngine.inputNode.removeTap(onBus: 0)
-        audioEngine.stop()
+        teardownFallbackEngine()
         scheduleMicRearm(attempt: 1)
     }
 
@@ -676,36 +620,39 @@ final class SessionRecorder: ObservableObject {
             guard let self, self.isRecordingSafe, !self.isSharingVoiceCommandTap else { return }
             if self.isVoiceCommandCapturing {
                 self.isSharingVoiceCommandTap = true
-                NSLog("[Recorder] Switched to shared VoiceCommandService tap during re-arm")
+                AppLog.info(.audio, "[Recorder] Switched to shared VoiceCommandService tap during re-arm")
                 return
             }
             do {
-                // Fresh engine: the stopped one reports the stale pre-change format (48 kHz vs the
-                // route's real 16 kHz HFP), which made every install attempt mismatch. A new engine
-                // reads the live route. Re-register the observer — it's bound per engine instance.
+                self.engineLock.lock()
                 self.audioEngine = AVAudioEngine()
+                self.engineLock.unlock()
                 self.registerConfigObserver()
                 try self.installMicTap()
-                NSLog("[Recorder] Mic re-armed after audio config change (attempt %d)", attempt)
+                AppLog.info(.audio, "[Recorder] Mic re-armed after audio config change (attempt \(attempt))")
             } catch {
-                NSLog("[Recorder] Mic re-arm attempt %d failed: %@", attempt, error.localizedDescription)
+                AppLog.warning(.audio, "[Recorder] Mic re-arm attempt \(attempt) failed: \(error.localizedDescription)")
                 if attempt < 3 {
                     self.scheduleMicRearm(attempt: attempt + 1)
                 }
-                // After 3 failures give up on audio: video keeps recording, and the next
-                // configuration change will trigger a fresh re-arm cycle anyway.
             }
         }
     }
 
     private func handleMic(_ buffer: AVAudioPCMBuffer) {
-        // Stamp at arrival on the shared host clock so audio lines up with video.
         let now = CMClockGetTime(hostClock)
-        guard let converter = audioConverter else { return }
 
+        micConvertLock.lock()
+        guard let converter = fallbackAudioConverter else {
+            micConvertLock.unlock()
+            return
+        }
         let ratio = audioOutFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: audioOutFormat, frameCapacity: capacity) else { return }
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: audioOutFormat, frameCapacity: capacity) else {
+            micConvertLock.unlock()
+            return
+        }
 
         var supplied = false
         var convError: NSError?
@@ -718,7 +665,12 @@ final class SessionRecorder: ObservableObject {
             statusPtr.pointee = .haveData
             return buffer
         }
-        if let convError { NSLog("[Recorder] audio convert error: %@", convError); return }
+        micConvertLock.unlock()
+
+        if let convError {
+            AppLog.warning(.audio, "[Recorder] audio convert error: \(convError.localizedDescription)")
+            return
+        }
         guard outBuffer.frameLength > 0 else { return }
 
         writerQueue.async {
@@ -727,7 +679,6 @@ final class SessionRecorder: ObservableObject {
     }
 
     private func appendAudio(_ buffer: AVAudioPCMBuffer, now: CMTime) {
-        // Drop audio that arrives before the first video frame has opened the session.
         guard let input = audioInput, let start = sessionStart, !finished,
               input.isReadyForMoreMediaData else { return }
         var pts = CMTimeSubtract(now, start)
@@ -736,7 +687,6 @@ final class SessionRecorder: ObservableObject {
         input.append(sample)
     }
 
-    /// Package an interleaved mono Int16 PCM buffer as a CMSampleBuffer at the given PTS.
     private func makeAudioSampleBuffer(_ buffer: AVAudioPCMBuffer, pts: CMTime) -> CMSampleBuffer? {
         let frames = Int(buffer.frameLength)
         guard frames > 0, let channel = buffer.int16ChannelData else { return nil }
@@ -784,7 +734,7 @@ final class SessionRecorder: ObservableObject {
     private func saveToPhotos(_ url: URL) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                NSLog("[Recorder] Photos permission denied")
+                AppLog.warning(.audio, "[Recorder] Photos permission denied")
                 try? FileManager.default.removeItem(at: url)
                 self.finish(url: nil)
                 return
@@ -794,10 +744,10 @@ final class SessionRecorder: ObservableObject {
             }) { success, error in
                 try? FileManager.default.removeItem(at: url)
                 if success {
-                    NSLog("[Recorder] Saved to Photos")
+                    AppLog.info(.audio, "[Recorder] Saved to Photos")
                     self.finish(url: url)
                 } else {
-                    NSLog("[Recorder] Save failed: %@", String(describing: error))
+                    AppLog.error(.audio, "[Recorder] Save failed: \(String(describing: error))")
                     self.finish(url: nil)
                 }
             }
@@ -805,6 +755,9 @@ final class SessionRecorder: ObservableObject {
     }
 
     private func finish(url: URL?) {
-        DispatchQueue.main.async { self.onFinished?(url) }
+        let callback = onFinished
+        DispatchQueue.main.async {
+            callback?(url)
+        }
     }
 }

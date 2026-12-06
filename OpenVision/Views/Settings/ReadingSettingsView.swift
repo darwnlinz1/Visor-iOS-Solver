@@ -1,13 +1,92 @@
 // OpenVision - ReadingSettingsView.swift
-// Separate MCQ & Essay speeds/pauses, dictation mode, voice pickers, hideTextSpeakOnly, and demo.
+// Separate MCQ & Essay speeds/pauses, dictation mode, statusCueMode, voice pickers, hideTextSpeakOnly,
+// and an isolated local AVSpeechSynthesizer demo runner that NEVER overwrites active `ReadingEngine.shared.plan`.
 
 import SwiftUI
 import AVFoundation
 
+@MainActor
+private final class IsolatedDemoSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published private(set) var isPlaying = false
+
+    private let synthesizer = AVSpeechSynthesizer()
+    private var pendingUtterances: [AVSpeechUtterance] = []
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func play(sampleText: String, settings: AppSettings) {
+        stop()
+        let parsed = AnswerFormat.parse(sampleText)
+        let assembler = ReplyAssembler(languageCode: "vi", readLineNumbers: settings.readLineNumbers)
+        let record = assembler.record(for: parsed)
+        let voice = settings.selectedVietnameseVoiceIdentifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+            ?? TTSService.bestVoice(for: "vi-VN")
+
+        var utterances: [AVSpeechUtterance] = []
+        for segment in record.segments {
+            let isMCQ: Bool
+            if case .mcq = segment.kind { isMCQ = true } else { isMCQ = false }
+            let rendered = VietMathSpeech.render(segment.speechText, vietnamese: true, style: settings.mathReadingStyle)
+            let spoken = VietMathSpeech.spokenText(rendered)
+            let cleaned = TTSService.cleanSpokenAudio(spoken)
+            guard !cleaned.isEmpty else { continue }
+            let u = AVSpeechUtterance(string: cleaned)
+            u.voice = voice
+            let baseRate = isMCQ ? settings.clampedMcqRate : settings.clampedEssayRate
+            u.rate = segment.speechText.contains("$")
+                ? max(0.20, min(0.60, baseRate * Float(settings.clampedMathRateFactor)))
+                : baseRate
+            u.postUtteranceDelay = isMCQ ? settings.clampedPauseBetweenAnswers : settings.clampedPauseBetweenLines
+            utterances.append(u)
+        }
+
+        guard !utterances.isEmpty else { return }
+        pendingUtterances = utterances
+        isPlaying = true
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                preferGlasses: settings.preferGlassesMic,
+                isMicActive: VoiceCommandService.shared.isListening
+            )
+            guard self.isPlaying else { return }
+            for u in self.pendingUtterances {
+                self.synthesizer.speak(u)
+            }
+        }
+    }
+
+    func stop() {
+        pendingUtterances.removeAll()
+        if synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        isPlaying = false
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.synthesizer.isSpeaking {
+                self.isPlaying = false
+            }
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.isPlaying = false
+        }
+    }
+}
+
 struct ReadingSettingsView: View {
     @EnvironmentObject var settingsManager: SettingsManager
-    @ObservedObject private var readingEngine = ReadingEngine.shared
-    @State private var isPlayingDemo = false
+    @StateObject private var demoSpeaker = IsolatedDemoSpeaker()
 
     private func voiceName(_ identifier: String?, language: String) -> String {
         if let identifier, let voice = AVSpeechSynthesisVoice(identifier: identifier) { return voice.name }
@@ -20,6 +99,20 @@ struct ReadingSettingsView: View {
 
     var body: some View {
         Form {
+            Section("Thông báo quy trình qua tai nghe") {
+                Picker("Mức thông báo quy trình", selection: $settingsManager.settings.statusCueMode) {
+                    ForEach(StatusCueMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode.rawValue)
+                    }
+                }
+                .onChange(of: settingsManager.settings.statusCueMode) { _, newValue in
+                    settingsManager.settings.spokenStatusUpdates = (newValue != StatusCueMode.off.rawValue)
+                }
+                Text(settingsManager.settings.resolvedStatusCueMode.subtitle)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             Section("Trắc nghiệm") {
                 sliderRow("Tốc độ trắc nghiệm", value: $settingsManager.settings.mcqRate, range: 0.35...0.6, step: 0.025, label: percent(settingsManager.settings.mcqRate))
                 doubleSliderRow("Nghỉ giữa các câu", value: $settingsManager.settings.pauseBetweenAnswers, range: 0...2.0, step: 0.1, label: String(format: "%.1f giây", settingsManager.settings.pauseBetweenAnswers))
@@ -74,31 +167,29 @@ struct ReadingSettingsView: View {
 
             Section {
                 Button {
-                    if readingEngine.isActive {
-                        isPlayingDemo = false
-                        readingEngine.stop()
+                    if demoSpeaker.isPlaying {
+                        demoSpeaker.stop()
                     } else {
                         playDemoSample()
                     }
                 } label: {
                     HStack {
                         Spacer()
-                        Image(systemName: readingEngine.isActive ? "stop.fill" : "play.circle.fill")
-                        Text(readingEngine.isActive ? "Dừng nghe thử" : "Nghe thử với cài đặt hiện tại")
+                        Image(systemName: demoSpeaker.isPlaying ? "stop.fill" : "play.circle.fill")
+                        Text(demoSpeaker.isPlaying ? "Dừng nghe thử" : "Nghe thử với cài đặt hiện tại")
                             .fontWeight(.semibold)
                         Spacer()
                     }
-                    .foregroundColor(readingEngine.isActive ? Theme.danger : Theme.accent)
+                    .foregroundColor(demoSpeaker.isPlaying ? Theme.danger : Theme.accent)
                 }
             } footer: {
-                Text("Đọc mẫu 3 câu trắc nghiệm và 1 bài tự luận 4 dòng theo đúng tốc độ và cách đọc toán hiện tại.")
+                Text("Đọc mẫu biệt lập 3 câu trắc nghiệm và 1 bài tự luận 4 dòng theo cài đặt hiện tại — không bao giờ ghi đè bài thi đang mở.")
             }
         }
         .navigationTitle("Đọc câu trả lời")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: settingsManager.settings) { _, _ in readingEngine.refreshConfigFromSettings() }
-        .onChange(of: readingEngine.isActive) { _, active in if !active { isPlayingDemo = false } }
-        .onDisappear { if isPlayingDemo && readingEngine.isActive { isPlayingDemo = false; readingEngine.stop() } }
+        .onChange(of: settingsManager.settings) { _, _ in ReadingEngine.shared.refreshConfigFromSettings() }
+        .onDisappear { demoSpeaker.stop() }
     }
 
     private func sliderRow(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, step: Float, label: String) -> some View {
@@ -128,9 +219,6 @@ struct ReadingSettingsView: View {
         L4: $x_1 = 2$, $x_2 = 3$.
         FINAL: Vậy tập nghiệm là $S = \{2; 3\}$.
         """#
-        let parsed = AnswerFormat.parse(sample)
-        let assembler = ReplyAssembler(languageCode: "vi", readLineNumbers: settingsManager.settings.readLineNumbers)
-        isPlayingDemo = true
-        readingEngine.replay(record: assembler.record(for: parsed))
+        demoSpeaker.play(sampleText: sample, settings: settingsManager.settings)
     }
 }

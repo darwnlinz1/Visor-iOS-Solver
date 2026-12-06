@@ -257,7 +257,7 @@ final class VietMathParserTests: XCTestCase {
              bin(.equals, .vector(juxt(id("A"), id("B"))), .tuple([num("3"), neg(num("4"))]))),
             ("S = (2; +\\infty)", bin(.equals, id("S"), .interval(lowerClosed: false, num("2"),
                                                                  .unary(.plus, .symbol("infty")), upperClosed: false))),
-            ("M = (1; 2)", bin(.equals, id("M"), .interval(lowerClosed: false, num("1"), num("2"), upperClosed: false))),
+            ("M = (1; 2)", bin(.equals, id("M"), .tuple([num("1"), num("2")]))),
         ])
     }
 

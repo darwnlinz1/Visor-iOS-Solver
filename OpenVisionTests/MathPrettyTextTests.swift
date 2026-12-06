@@ -1,5 +1,5 @@
 // OpenVision - MathPrettyTextTests.swift
-// Pure Foundation tests for native Unicode math rendering (PLAN.md §4.5, T6.1).
+// Pure Foundation tests for native Unicode math rendering (PLAN.md §4.5, T6.1, v4.0).
 
 import XCTest
 @testable import OpenVision
@@ -25,5 +25,30 @@ final class MathPrettyTextTests: XCTestCase {
         XCTAssertFalse(rendered.contains("\\"), rendered)
         XCTAssertTrue(rendered.contains("∫"), rendered)
         XCTAssertTrue(rendered.contains("30°"), rendered)
+    }
+
+    func testV4SetBracesWordBoundariesOverlineAndArraySpecs() {
+        // Set braces `\{ \}` are preserved while LaTeX grouping braces are stripped!
+        XCTAssertEqual(MathPrettyText.format(#"$S = \{\frac{1}{2}; 2\}$"#), "S = {1/2; 2}")
+        XCTAssertEqual(MathPrettyText.format(#"$D = \mathbb{R} \setminus \{0\}$"#), "D = ℝ ∖ {0}")
+
+        // Word-boundary stripping never breaks `\leftrightarrow`, `\bigtriangleup`, `\bigcap`!
+        XCTAssertEqual(MathPrettyText.format(#"$A \leftrightarrow B$"#), "A ↔ B")
+        XCTAssertEqual(MathPrettyText.format(#"$\bigtriangleup ABC$"#), "△ ABC")
+        XCTAssertEqual(MathPrettyText.format(#"$\bigcap A_i$"#), "⋂ Aᵢ")
+
+        // `\overline{z}` renders Unicode combining overline (`z̄`)
+        XCTAssertEqual(MathPrettyText.format(#"$\overline{z}$"#), "z\u{0304}")
+        XCTAssertEqual(MathPrettyText.format(#"$\bar{X}$"#), "X\u{0304}")
+
+        // `\begin{array}{l}` / `{cc}` strips column spec cleanly
+        let arrayRendered = MathPrettyText.format(#"$\left\{\begin{array}{l} x=1 \\ y=2 \end{array}\right.$"#)
+        XCTAssertEqual(arrayRendered, "{ x=1 ; y=2")
+        XCTAssertFalse(arrayRendered.contains("l "), arrayRendered)
+
+        // University & negation compounds
+        XCTAssertEqual(MathPrettyText.format(#"$x \not\in A$"#), "x ∉ A")
+        XCTAssertEqual(MathPrettyText.format(#"$\|x\|_2$"#), "‖x‖₂")
+        XCTAssertEqual(MathPrettyText.format(#"$A^T$"#), "Aᵀ")
     }
 }

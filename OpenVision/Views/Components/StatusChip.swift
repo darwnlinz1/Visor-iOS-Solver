@@ -1,5 +1,5 @@
 // OpenVision - StatusChip.swift
-// Interactive status chips and the v3.0 5-step real-time pipeline progress card (`LiveActivityCard`).
+// Liquid Glass interactive status chips and the v4.0 5-step real-time pipeline progress card (`LiveActivityCard`).
 
 import SwiftUI
 
@@ -38,19 +38,12 @@ struct StatusChip: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(
-            Capsule()
-                .fill(isEmphasized ? tint.opacity(0.16) : Theme.bgElevated.opacity(0.9))
-                .overlay(
-                    Capsule()
-                        .stroke(isEmphasized ? tint.opacity(0.55) : Theme.bgElevatedStroke, lineWidth: 1)
-                )
-        )
+        .liquidGlassPill(tint: isEmphasized ? tint : nil, interactive: action != nil)
     }
 }
 
 /// Real-time 5-step pipeline status card showing exact progress ("Chụp" -> "Gửi ảnh" -> "Phân tích" -> "Phản hồi" -> "Đọc kính"),
-/// percentage bar, elapsed timer, active model/key, and clear error/recovery feedback.
+/// percentage bar, elapsed timer, active model/key, and clear v4.0 continuous telemetry feedback.
 struct LiveActivityCard: View {
     let activity: LiveActivity
     let outputLabel: String
@@ -110,14 +103,7 @@ struct LiveActivityCard: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                .fill(Theme.bgCard.opacity(0.96))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .stroke(accentColor.opacity(0.45), lineWidth: 1)
-                )
-        )
+        .liquidGlassCard(cornerRadius: Theme.Radius.card, style: .tinted(accentColor))
     }
 
     private func phaseStepper(current: PipelinePhase) -> some View {
@@ -142,8 +128,12 @@ struct LiveActivityCard: View {
 
     private var showsSpinner: Bool {
         switch activity.stage {
-        case .connectingGlasses, .reconnectingGlasses, .capturingPhoto, .transferringPhoto,
-             .optimizingPhoto, .uploadingPhoto, .agentThinking, .retrying, .agentResponding,
+        case .connectingGlasses, .reconnectingGlasses, .capturingPhoto,
+             .transferringPhoto, .transferringHighResPhoto,
+             .optimizingPhoto, .uploadingPhoto, .uploadingProgress, .uploadInterruptedResuming,
+             .agentThinking, .analyzingProblem, .verifyingMath, .thinkingHeartbeat,
+             .retrying, .retryingAttempt, .networkHandover, .switchingKey, .switchingModel,
+             .agentResponding, .aiResponding, .responseProgress,
              .recoveringAudioRoute:
             return true
         default:
@@ -153,7 +143,11 @@ struct LiveActivityCard: View {
 
     private var showsElapsedTimer: Bool {
         switch activity.stage {
-        case .capturingPhoto, .transferringPhoto, .optimizingPhoto, .uploadingPhoto, .agentThinking, .retrying, .agentResponding:
+        case .capturingPhoto, .transferringPhoto, .transferringHighResPhoto,
+             .optimizingPhoto, .uploadingPhoto, .uploadingProgress, .uploadInterruptedResuming,
+             .agentThinking, .analyzingProblem, .verifyingMath, .thinkingHeartbeat,
+             .retrying, .retryingAttempt, .networkHandover, .switchingKey, .switchingModel,
+             .agentResponding, .aiResponding, .responseProgress:
             return true
         default:
             return false
@@ -182,12 +176,12 @@ struct LiveActivityCard: View {
 }
 
 #Preview {
-    let stage = TurnStage.agentThinking(model: "gemini-3.5-flash-lite", keyLabel: "key 1/3", hasPhoto: true, waitPulse: 0)
+    let stage = TurnStage.analyzingProblem(model: "gemini-4-hydrogen", keyLabel: "key 1/3", hasPhoto: true)
     let pres = PipelineStatusPolicy.present(stage, cueMode: .full, vietnamese: true)
     ZStack {
         Theme.bg.ignoresSafeArea()
         VStack(spacing: 12) {
-            StatusChip(icon: "eyeglasses", label: "Kính: Đang hoạt động", tint: Theme.success, isEmphasized: true)
+            StatusChip(icon: "eyeglasses", label: "Kính: Sẵn sàng", tint: Theme.success, isEmphasized: true)
             LiveActivityCard(activity: LiveActivity(stage: stage, presentation: pres), outputLabel: "Kính (A2DP)", turnStartedAt: Date().addingTimeInterval(-4))
         }
         .padding()
