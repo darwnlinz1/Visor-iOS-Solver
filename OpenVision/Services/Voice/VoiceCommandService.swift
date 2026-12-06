@@ -232,7 +232,7 @@ final class VoiceCommandService: ObservableObject {
         "vi dơn", "vi giừn"
     ]
 
-    private static func normalizeForWakeWordMatching(_ text: String) -> String {
+    private nonisolated static func normalizeForWakeWordMatching(_ text: String) -> String {
         let stripped = text.lowercased().replacingOccurrences(
             of: #"[,\.\!\?;:–—\-]+"#,
             with: " ",
@@ -279,7 +279,7 @@ final class VoiceCommandService: ObservableObject {
     }
 
     /// Matches stop intent strictly on `command` (text AFTER the wake word — fixes A-06 echo false stops).
-    static func isStopPhrase(_ command: String) -> Bool {
+    nonisolated static func isStopPhrase(_ command: String) -> Bool {
         let lower = normalizeForWakeWordMatching(command)
         guard !lower.isEmpty else { return false }
         if lower.contains("video") || lower.contains("stream") { return false }
@@ -295,7 +295,7 @@ final class VoiceCommandService: ObservableObject {
         }
     }
 
-    static func isHealthCheckPhrase(_ command: String) -> Bool {
+    nonisolated static func isHealthCheckPhrase(_ command: String) -> Bool {
         let lower = normalizeForWakeWordMatching(command)
         guard !lower.isEmpty else { return false }
         let triggers = [
