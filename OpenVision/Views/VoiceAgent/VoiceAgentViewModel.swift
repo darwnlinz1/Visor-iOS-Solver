@@ -429,7 +429,12 @@ final class RecentPhotoScanner: NSObject, ObservableObject, PHPhotoLibraryChange
                 }
 
                 let timeoutTask = Task.detached {
-                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: 15_000_000_000)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
                     requestBox.cancelAll()
                     resumeOnce(nil)
                 }

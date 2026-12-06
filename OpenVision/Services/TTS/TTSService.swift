@@ -133,7 +133,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
 
     /// Monotonic epoch incremented on `stop()`, `handleMediaServicesReset()`, and `stopStatusCuesOnly()` (A-05).
     private(set) var deliveryEpoch: UInt64 = 0
-    private var lowVolumeWarnedEpoch: UInt64 = 0
+    private var lowVolumeWarnedEpoch: UInt64? = nil
 
     // MARK: - Queue & Dual-Lane State (§3E)
 

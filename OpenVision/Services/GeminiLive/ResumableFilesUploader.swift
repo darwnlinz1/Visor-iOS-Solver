@@ -259,9 +259,19 @@ public actor ResumableFilesUploader {
 
         // 1. Check 47h `file_uri_cache[(sha256, keyHash)]` (L1 memory + L2 SQLite).
         if let cached = memoryCache[cacheKey], cached.expiresAt > now {
+            let cachedHit = UploadedFileRef(
+                fileURI: cached.fileURI,
+                fileName: cached.fileName,
+                mimeType: cached.mimeType,
+                sha256: cached.sha256,
+                keyHash: cached.keyHash,
+                byteCount: cached.byteCount,
+                expiresAt: cached.expiresAt,
+                fromCache: true
+            )
             onProgress?(.milestone(percent: 100, uploadedBytes: data.count, totalBytes: data.count, resumed: false))
-            onProgress?(.completed(fileURI: cached.fileURI, totalBytes: data.count, fromCache: true))
-            return cached
+            onProgress?(.completed(fileURI: cachedHit.fileURI, totalBytes: data.count, fromCache: true))
+            return cachedHit
         }
         if let store,
            let dbCached = try? await store.lookupFileURI(sha256: resolvedSHA, keyHash: keyHash, now: now) {
