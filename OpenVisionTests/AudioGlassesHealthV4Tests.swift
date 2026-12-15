@@ -638,6 +638,7 @@ final class AudioGlassesHealthV4Tests: XCTestCase {
         XCTAssertEqual(ReadingEngine.localizedRepeatLeadIn(for: "en"), "Repeating the answer.")
     }
 
+    @MainActor
     func testTTSHandleMediaServicesResetReplaysAllQueuedAnswerPiecesAndIgnoresStalePause() async {
         var createdDrivers: [ScriptedSpeechDriver] = []
         let tts = TTSService(
@@ -666,6 +667,7 @@ final class AudioGlassesHealthV4Tests: XCTestCase {
         XCTAssertFalse(tts.isPaused, "stale didPause from inactive utterance must be ignored")
     }
 
+    @MainActor
     func testConnectionHealthCheckCoalescesConcurrentCallsBeforeFirstReport() async {
         var probeInvocations = 0
         let service = ConnectionHealthCheckService(
@@ -673,22 +675,16 @@ final class AudioGlassesHealthV4Tests: XCTestCase {
                 probeInvocations += 1
                 try? await Task.sleep(nanoseconds: 80_000_000)
                 return GlassesHealthSnapshot(
-                    isConnected: true,
-                    connectionState: .connected,
-                    didAutoResume: false,
-                    batteryPercent: 85,
-                    isCharging: false,
-                    thermalState: .nominal,
-                    hingeClosed: false
+                    connectionState: .ready, isRegistered: true, isConnected: true, isButtonLinkActive: true,
+                    batteryPercent: 85, isCharging: false, thermalState: .nominal, hingeClosed: false,
+                    didAutoResume: false, deviceID: "rb-meta-1"
                 )
             },
             audioRouteProbe: {
                 LivePlaybackRouteStatus(
-                    isSessionActive: true,
-                    target: .glassesBluetooth(name: "Ray-Ban Meta"),
-                    isBluetoothOutput: true,
-                    outputVolume: 0.7,
-                    activationErrorCode: nil
+                    target: .glassesBluetooth(portName: "Ray-Ban Meta", isA2DP: true),
+                    outputVolume: 0.7, isLowVolume: false, isSessionActive: true,
+                    activationErrorCode: nil, isBluetoothOutput: true, routeDescription: "Ray-Ban Meta"
                 )
             },
             networkProbe: {

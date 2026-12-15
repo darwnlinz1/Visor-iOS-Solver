@@ -307,50 +307,8 @@ final class ConnectionHealthCheckService: ObservableObject {
         if let running = activeHealthCheckTask {
             return await running.value
         }
-        let task = Task { @MainActor [weak self] () -> ConnectionHealthReport in
-            guard let self else {
-                let fallbackGlasses = GlassesAudioHealthCheckResult.evaluate(
-                    glasses: GlassesHealthSnapshot(
-                        isConnected: false,
-                        connectionState: .disconnected,
-                        didAutoResume: false,
-                        batteryPercent: nil,
-                        isCharging: false,
-                        thermalState: .nominal,
-                        hingeClosed: nil
-                    ),
-                    audio: LivePlaybackRouteStatus(
-                        isSessionActive: false,
-                        target: .none,
-                        isBluetoothOutput: false,
-                        outputVolume: 0,
-                        activationErrorCode: nil
-                    )
-                )
-                let fallbackNetwork = NetworkProbeResult(
-                    connectionKind: .offline,
-                    tier: .t5Offline,
-                    rttMs: nil,
-                    healthyAPIKeyCount: 0,
-                    totalAPIKeyCount: 0
-                )
-                return ConnectionHealthReport(
-                    timestamp: Date(),
-                    elapsedMs: 1,
-                    glassesAndAudio: fallbackGlasses,
-                    networkAndAPI: fallbackNetwork,
-                    speakerAndTTS: TTSSelfTestResult(
-                        didStartAudio: false,
-                        rebuildAttempts: 0,
-                        usedDefaultVoiceFallback: false,
-                        triggeredWarningHaptic: false,
-                        spokenSummary: "",
-                        status: .red,
-                        detail: "Dịch vụ kiểm tra kết nối đã bị hủy"
-                    )
-                )
-            }
-            return await self.executeHealthCheck()
+        let task = Task { @MainActor () -> ConnectionHealthReport in
+            await self.executeHealthCheck()
         }
         activeHealthCheckTask = task
         let result = await task.value
