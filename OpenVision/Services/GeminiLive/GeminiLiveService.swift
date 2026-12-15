@@ -179,6 +179,7 @@ private struct PreparedMediaItem: Sendable {
 /// redirect blocking, passive metrics, and upload progress tracking.
 private final class FallbackStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let allowedHost: String
+    private let onUploadActivity: (@Sendable () -> Void)?
     private let onUploadProgress: (@Sendable (Double) -> Void)?
     private let onSample: (@Sendable (TransportTransactionSample) -> Void)?
 
@@ -194,10 +195,12 @@ private final class FallbackStreamDelegate: NSObject, URLSessionDataDelegate, @u
 
     init(
         allowedHost: String,
+        onUploadActivity: (@Sendable () -> Void)? = nil,
         onUploadProgress: (@Sendable (Double) -> Void)? = nil,
         onSample: (@Sendable (TransportTransactionSample) -> Void)? = nil
     ) {
         self.allowedHost = allowedHost.lowercased()
+        self.onUploadActivity = onUploadActivity
         self.onUploadProgress = onUploadProgress
         self.onSample = onSample
         var captured: AsyncThrowingStream<Data, Error>.Continuation?
@@ -247,6 +250,9 @@ private final class FallbackStreamDelegate: NSObject, URLSessionDataDelegate, @u
         totalBytesSent: Int64,
         totalBytesExpectedToSend: Int64
     ) {
+        if bytesSent > 0 {
+            onUploadActivity?()
+        }
         guard totalBytesExpectedToSend > 0 else { return }
         let fraction = min(1.0, max(0.0, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
         let bucket = fraction >= 0.999 ? 10 : Int(fraction * 4.0)
@@ -992,6 +998,7 @@ final class GeminiLiveService: ObservableObject {
 
         var attempt = 0
         var networkFailures = 0
+        var staleResourceRetries = 0
         var healedSignatures = false
         var lastErrorMessage = "Không nhận được phản hồi từ Gemini API"
         var finalFailureKind: GeminiFailureKind = .network
@@ -1347,18 +1354,37 @@ final class GeminiLiveService: ObservableObject {
 
                 case .capabilityDowngrade(let downgradeKind, let detail):
                     AppLog.info(.gemini, "Interactions capability downgrade (\(downgradeKind)): \(detail.prefix(160))")
+                    var didDowngrade = false
                     switch downgradeKind {
                     case .backgroundUnsupported:
-                        interactionsBackgroundSupported = false
+                        if interactionsBackgroundSupported {
+                            interactionsBackgroundSupported = false
+                            didDowngrade = true
+                        }
                     case .thinkingUnsupported:
-                        thinkingSupported = false
+                        if thinkingSupported {
+                            thinkingSupported = false
+                            didDowngrade = true
+                        }
                     case .codeExecutionUnsupported:
-                        codeExecutionSupported = false
+                        if codeExecutionSupported {
+                            codeExecutionSupported = false
+                            didDowngrade = true
+                        }
                     case .interactionsEndpointUnsupported:
-                        interactionsEndpointSupported = false
+                        if interactionsEndpointSupported {
+                            interactionsEndpointSupported = false
+                            didDowngrade = true
+                        }
                     }
-                    attempt -= 1
-                    continue retryLoop
+                    if didDowngrade {
+                        attempt -= 1
+                        continue retryLoop
+                    }
+                    lastErrorMessage = "HTTP 400: \(detail.prefix(300))"
+                    finalFailureKind = .blockedOrInvalid
+                    finalFailureDetail = .blockedOrInvalid
+                    break retryLoop
 
                 case .captivePortal(let msg):
                     finalFailureKind = .offline
@@ -1380,8 +1406,15 @@ final class GeminiLiveService: ObservableObject {
                                 await resumableUploader.invalidateCache(sha256: item.sha256, apiKey: key)
                             }
                         }
-                        attempt -= 1
-                        continue retryLoop
+                        staleResourceRetries += 1
+                        if staleResourceRetries <= 2 {
+                            attempt -= 1
+                            continue retryLoop
+                        }
+                        lastErrorMessage = "HTTP \(status): \(body.prefix(300))"
+                        finalFailureKind = .blockedOrInvalid
+                        finalFailureDetail = .staleResource
+                        break retryLoop
                     }
 
                     await circuitBreaker.recordFailure(classification, model: model, apiKey: key)
@@ -1492,13 +1525,21 @@ final class GeminiLiveService: ObservableObject {
                 onTelemetryEvent?(.captivePortalDetected)
                 break retryLoop
 
-            case .staleResourceScope(let kind, _):
+            case .staleResourceScope(let kind, let message):
                 AppLog.warning(.gemini, "Fallback streamGenerateContent hit staleResourceScope (\(kind)) — evicting without poisoning key")
                 uploadedFileRefsByKeyHash.removeValue(forKey: keyHash)
                 for item in mediaForAttempt {
                     await resumableUploader.invalidateCache(sha256: item.sha256, apiKey: key)
                 }
-                attempt -= 1
+                staleResourceRetries += 1
+                if staleResourceRetries <= 2 {
+                    attempt -= 1
+                } else {
+                    lastErrorMessage = message
+                    finalFailureKind = .blockedOrInvalid
+                    finalFailureDetail = .staleResource
+                    break retryLoop
+                }
 
             case .rateLimited(let retryAfter):
                 AppLog.warning(.gemini, "\(model) quota exhausted (429) for \(keyLabel)")
@@ -1870,8 +1911,14 @@ final class GeminiLiveService: ObservableObject {
             onStatusUpdate?(.waitingForModel(model: model, keyLabel: keyLabel))
         }
 
+        let clock = FallbackWatchdogClock()
+        clock.configure(limit: 15.0) // connect phase
+
         let delegate = FallbackStreamDelegate(
             allowedHost: Self.apiHost,
+            onUploadActivity: { [clock] in
+                clock.touch()
+            },
             onUploadProgress: { [weak self] fraction in
                 Task { @MainActor [weak self] in
                     guard let self, self.requestGeneration == generation else { return }
@@ -1889,9 +1936,6 @@ final class GeminiLiveService: ObservableObject {
 
         let dataTask = session.dataTask(with: request)
         dataTask.delegate = delegate
-
-        let clock = FallbackWatchdogClock()
-        clock.configure(limit: 15.0) // connect phase
         let watchdog = Task {
             let pollNs: UInt64 = 200_000_000
             while !Task.isCancelled {

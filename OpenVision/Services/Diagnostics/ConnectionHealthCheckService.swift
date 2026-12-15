@@ -247,6 +247,8 @@ final class ConnectionHealthCheckService: ObservableObject {
     @Published private(set) var isChecking: Bool = false
     @Published private(set) var lastReport: ConnectionHealthReport?
 
+    private var activeHealthCheckTask: Task<ConnectionHealthReport, Never>?
+
     // MARK: - Injected Probes (overridable by `impl-ui-wiring` and unit tests)
 
     var glassesProbe: @MainActor @Sendable () async -> GlassesHealthSnapshot
@@ -302,9 +304,19 @@ final class ConnectionHealthCheckService: ObservableObject {
 
     @discardableResult
     func runHealthCheck() async -> ConnectionHealthReport {
-        if isChecking, let existing = lastReport {
-            return existing
+        if let running = activeHealthCheckTask {
+            return await running.value
         }
+        let task = Task { @MainActor () -> ConnectionHealthReport in
+            await self.executeHealthCheck()
+        }
+        activeHealthCheckTask = task
+        let result = await task.value
+        activeHealthCheckTask = nil
+        return result
+    }
+
+    private func executeHealthCheck() async -> ConnectionHealthReport {
         isChecking = true
         let startedAt = Date()
         let lease = SessionBackgroundKeepAlive.shared.acquireLease(reason: .healthCheck, maxDuration: 60)
