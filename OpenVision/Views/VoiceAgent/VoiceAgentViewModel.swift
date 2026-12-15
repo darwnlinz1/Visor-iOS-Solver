@@ -2117,7 +2117,7 @@ final class VoiceAgentViewModel: ObservableObject {
                 MetricsCollector.shared.markFirstToken()
                 let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
                     ? (lang == "vi" ? "AI đang phản hồi." : "AI is responding.") : nil
-                self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn)
+                self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn, isStreamingTurn: true)
                 return
             }
 
@@ -2170,7 +2170,7 @@ final class VoiceAgentViewModel: ObservableObject {
                 let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
                     ? (compiled.languageCode == "vi" ? "AI đang phản hồi." : "AI is responding.")
                     : nil
-                self.startReadingWithRouteGuardian(plan: compiled, leadIn: leadIn)
+                self.startReadingWithRouteGuardian(plan: compiled, leadIn: leadIn, isStreamingTurn: true)
                 return
             }
 
@@ -2247,7 +2247,7 @@ final class VoiceAgentViewModel: ObservableObject {
                     let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
                         ? (finalPlan.languageCode == "vi" ? "AI đang phản hồi." : "AI is responding.")
                         : nil
-                    self.startReadingWithRouteGuardian(plan: finalPlan, leadIn: leadIn)
+                    self.startReadingWithRouteGuardian(plan: finalPlan, leadIn: leadIn, isStreamingTurn: true)
                 } else {
                     MetricsCollector.shared.abandonTurn()
                 }
@@ -2291,7 +2291,7 @@ final class VoiceAgentViewModel: ObservableObject {
                         let leadIn = self.settingsManager.settings.resolvedStatusCueMode == .full
                             ? (lang == "vi" ? "AI đang phản hồi." : "AI is responding.")
                             : nil
-                        self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn)
+                        self.startReadingWithRouteGuardian(plan: plan, leadIn: leadIn, isStreamingTurn: true)
                     } else {
                         MetricsCollector.shared.abandonTurn()
                     }
@@ -2484,14 +2484,20 @@ final class VoiceAgentViewModel: ObservableObject {
 
     /// Runs live `AVAudioSession` + Bluetooth route verification BEFORE EVERY spoken answer (§3D / `C-01`).
     /// Never takes an unverified cache fast-path, and never drops segments arriving mid-check.
-    private func startReadingWithRouteGuardian(plan: ReadingPlan, leadIn: String?) {
+    private func startReadingWithRouteGuardian(
+        plan: ReadingPlan,
+        leadIn: String?,
+        isStreamingTurn: Bool = false
+    ) {
         answerDeliveryGeneration &+= 1
         let generation = answerDeliveryGeneration
         let epoch = turnEpoch
         isVerifyingRouteForAnswer = true
         hasStartedReadingEngineForTurn = false
         pendingUndeliveredPlan = nil
-        streamingPlan = plan
+        if isStreamingTurn {
+            streamingPlan = plan
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2501,8 +2507,8 @@ final class VoiceAgentViewModel: ObservableObject {
             }
 
             // Grab the latest plan including every segment streamed during the route check.
-            var latestPlan = self.streamingPlan ?? self.activePlan ?? plan
-            if self.pendingFinishReadingAfterRouteCheck {
+            var latestPlan = isStreamingTurn ? (self.streamingPlan ?? self.activePlan ?? plan) : plan
+            if isStreamingTurn && self.pendingFinishReadingAfterRouteCheck {
                 latestPlan.isComplete = true
             }
             self.isVerifyingRouteForAnswer = false
@@ -2510,8 +2516,10 @@ final class VoiceAgentViewModel: ObservableObject {
             if self.shouldBlockPhoneLeak(for: verification) {
                 AppLog.warning(.audio, "Glasses audio unavailable after retries — buffering answer in pendingUndeliveredPlan (glassesOnlyPlayback=true)")
                 self.pendingUndeliveredPlan = latestPlan
-                self.streamingPlan = nil
-                self.pendingFinishReadingAfterRouteCheck = false
+                if isStreamingTurn {
+                    self.streamingPlan = nil
+                    self.pendingFinishReadingAfterRouteCheck = false
+                }
                 self.agentState = .idle
                 self.voiceCommandService.isBargeInPaused = false
                 HapticFeedback.warning()
@@ -2522,7 +2530,7 @@ final class VoiceAgentViewModel: ObservableObject {
 
             self.hasStartedReadingEngineForTurn = true
             self.readingEngine.start(plan: latestPlan, leadIn: leadIn)
-            if self.pendingFinishReadingAfterRouteCheck {
+            if isStreamingTurn && self.pendingFinishReadingAfterRouteCheck {
                 self.pendingFinishReadingAfterRouteCheck = false
                 if !latestPlan.isComplete {
                     self.readingEngine.finishAppending(answerType: latestPlan.answerType)
