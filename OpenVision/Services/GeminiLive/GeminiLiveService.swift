@@ -179,6 +179,7 @@ private struct PreparedMediaItem: Sendable {
 /// redirect blocking, passive metrics, and upload progress tracking.
 private final class FallbackStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let allowedHost: String
+    private let onUploadActivity: (@Sendable () -> Void)?
     private let onUploadProgress: (@Sendable (Double) -> Void)?
     private let onSample: (@Sendable (TransportTransactionSample) -> Void)?
 
@@ -194,10 +195,12 @@ private final class FallbackStreamDelegate: NSObject, URLSessionDataDelegate, @u
 
     init(
         allowedHost: String,
+        onUploadActivity: (@Sendable () -> Void)? = nil,
         onUploadProgress: (@Sendable (Double) -> Void)? = nil,
         onSample: (@Sendable (TransportTransactionSample) -> Void)? = nil
     ) {
         self.allowedHost = allowedHost.lowercased()
+        self.onUploadActivity = onUploadActivity
         self.onUploadProgress = onUploadProgress
         self.onSample = onSample
         var captured: AsyncThrowingStream<Data, Error>.Continuation?
@@ -247,6 +250,9 @@ private final class FallbackStreamDelegate: NSObject, URLSessionDataDelegate, @u
         totalBytesSent: Int64,
         totalBytesExpectedToSend: Int64
     ) {
+        if bytesSent > 0 {
+            onUploadActivity?()
+        }
         guard totalBytesExpectedToSend > 0 else { return }
         let fraction = min(1.0, max(0.0, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
         let bucket = fraction >= 0.999 ? 10 : Int(fraction * 4.0)
@@ -1910,8 +1916,10 @@ final class GeminiLiveService: ObservableObject {
 
         let delegate = FallbackStreamDelegate(
             allowedHost: Self.apiHost,
-            onUploadProgress: { [weak self, clock] fraction in
+            onUploadActivity: { [clock] in
                 clock.touch()
+            },
+            onUploadProgress: { [weak self] fraction in
                 Task { @MainActor [weak self] in
                     guard let self, self.requestGeneration == generation else { return }
                     if fraction >= 0.999 {
