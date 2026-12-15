@@ -857,6 +857,7 @@ final class VoiceAgentViewModel: ObservableObject {
     private func advanceTurnEpoch() -> TurnEpoch {
         turnEpoch = turnEpoch.next()
         answerDeliveryGeneration &+= 1
+        isVerifyingRouteForAnswer = false
         return turnEpoch
     }
 
@@ -2484,20 +2485,18 @@ final class VoiceAgentViewModel: ObservableObject {
     /// Runs live `AVAudioSession` + Bluetooth route verification BEFORE EVERY spoken answer (§3D / `C-01`).
     /// Never takes an unverified cache fast-path, and never drops segments arriving mid-check.
     private func startReadingWithRouteGuardian(plan: ReadingPlan, leadIn: String?) {
+        answerDeliveryGeneration &+= 1
         let generation = answerDeliveryGeneration
         let epoch = turnEpoch
         isVerifyingRouteForAnswer = true
         hasStartedReadingEngineForTurn = false
         pendingUndeliveredPlan = nil
-        if streamingPlan == nil {
-            streamingPlan = plan
-        }
+        streamingPlan = plan
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             let verification = await self.prepareAudioForOutput(isStatusCue: false)
             guard generation == self.answerDeliveryGeneration, epoch == self.turnEpoch else {
-                self.isVerifyingRouteForAnswer = false
                 return
             }
 

@@ -1075,7 +1075,8 @@ final class VoiceCommandService: ObservableObject {
             }
         }
         if let bestUpper {
-            return String(text[bestUpper...]).trimmingCharacters(in: .whitespaces)
+            let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.!?;:-"))
+            return String(text[bestUpper...]).trimmingCharacters(in: trimChars)
         }
         return Self.stripWakeWord(from: text, defaultWakeWord: wakeWord)
     }

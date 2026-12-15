@@ -252,7 +252,10 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     /// Called by `AudioSessionManager.onMediaServicesReset` to recover any in-flight answer seamlessly.
     func handleMediaServicesReset() {
         deliveryEpoch &+= 1
-        let headToReplay = queuedItems.first(where: { !$0.isStatusCue })
+        let answerItems = queuedItems.filter { !$0.isStatusCue }
+        let headToReplay = answerItems.first
+        let remainingSpecs = Array(answerItems.dropFirst().map(\.replaySpec))
+        let replayedTokens = Set(answerItems.compactMap { $0.replaySpec.selfTestToken })
         cancelAllWatchdogs()
         activeUtterances.removeAll()
         answerUtterances.removeAll()
@@ -263,8 +266,21 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         pendingCoalescedStatusCue = nil
         rebuildSynthesizer(reason: "mediaServicesWereReset")
 
+        // Resolve any self-test waiters that are not being replayed so they never hang.
+        for token in Array(activeSelfTestWaiters.keys) where !replayedTokens.contains(token) {
+            resolveSelfTest(
+                token: token,
+                didStart: false,
+                rebuildAttempts: synthesizerRebuildCount,
+                usedDefaultVoice: didFallbackToDefaultVoice
+            )
+        }
+
         if let head = headToReplay {
             enqueueReplay(head.replaySpec, retryCount: head.retryCount + 1)
+            for tail in remainingSpecs {
+                enqueueSpec(tail, retryCount: 0)
+            }
         } else {
             isSpeaking = false
             isPaused = false
@@ -764,7 +780,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         let task = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            guard expectedEpoch == self.deliveryEpoch else { return }
+            guard expectedEpoch == self.deliveryEpoch, !self.isPaused else { return }
             guard self.activeUtterances.contains(id), !self.startedUtterances.contains(id) else { return }
             await self.recoverStalledUtterance(id, expectedEpoch: expectedEpoch)
         }
@@ -793,7 +809,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     ///   (escapes hung `Linh Enhanced` in `speechd`).
     private func recoverStalledUtterance(_ id: ObjectIdentifier, expectedEpoch: UInt64) async {
         cancelWatchdog(for: id)
-        guard expectedEpoch == deliveryEpoch else { return }
+        guard expectedEpoch == deliveryEpoch, !isPaused else { return }
         guard let stalledIndex = queuedItems.firstIndex(where: { $0.id == id }) else { return }
         let stalled = queuedItems[stalledIndex]
 
@@ -1028,14 +1044,18 @@ extension TTSService: AVSpeechSynthesizerDelegate {
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
         Task { @MainActor in
+            guard self.activeUtterances.contains(id) else { return }
             self.isPaused = true
             self.onPauseChanged?(true)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
         Task { @MainActor in
+            guard self.activeUtterances.contains(id) else { return }
             self.isPaused = false
             self.onPauseChanged?(false)
         }

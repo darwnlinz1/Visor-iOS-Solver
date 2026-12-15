@@ -637,4 +637,88 @@ final class AudioGlassesHealthV4Tests: XCTestCase {
         XCTAssertEqual(ReadingEngine.localizedRepeatLeadIn(for: "vi"), "Đọc lại đáp án.")
         XCTAssertEqual(ReadingEngine.localizedRepeatLeadIn(for: "en"), "Repeating the answer.")
     }
+
+    func testTTSHandleMediaServicesResetReplaysAllQueuedAnswerPiecesAndIgnoresStalePause() async {
+        var createdDrivers: [ScriptedSpeechDriver] = []
+        let tts = TTSService(
+            driverFactory: {
+                let d = ScriptedSpeechDriver(index: createdDrivers.count, shouldStall: true)
+                createdDrivers.append(d)
+                return d
+            },
+            observeSystemNotifications: false
+        )
+        tts.startWatchdogSeconds = 10.0
+
+        tts.speak("Câu một. Câu hai.", languageCode: "vi-VN")
+        XCTAssertEqual(createdDrivers.count, 1)
+        let originalUtterances = createdDrivers[0].spokenUtterances
+        XCTAssertEqual(originalUtterances.count, 2)
+
+        tts.handleMediaServicesReset()
+        XCTAssertEqual(createdDrivers.count, 2, "mediaServicesWereReset must rebuild synthesizer")
+        XCTAssertEqual(createdDrivers[1].spokenTexts.count, 2, "must replay head AND remaining queued answer pieces")
+
+        // Stale didPause from a pre-reset utterance must not flip isPaused on the new active utterances.
+        let dummySynth = AVSpeechSynthesizer()
+        tts.speechSynthesizer(dummySynth, didPause: originalUtterances[0])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(tts.isPaused, "stale didPause from inactive utterance must be ignored")
+    }
+
+    func testConnectionHealthCheckCoalescesConcurrentCallsBeforeFirstReport() async {
+        var probeInvocations = 0
+        let service = ConnectionHealthCheckService(
+            glassesProbe: {
+                probeInvocations += 1
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                return GlassesHealthSnapshot(
+                    isConnected: true,
+                    connectionState: .connected,
+                    didAutoResume: false,
+                    batteryPercent: 85,
+                    isCharging: false,
+                    thermalState: .nominal,
+                    hingeClosed: false
+                )
+            },
+            audioRouteProbe: {
+                LivePlaybackRouteStatus(
+                    isSessionActive: true,
+                    target: .glassesBluetooth(name: "Ray-Ban Meta"),
+                    isBluetoothOutput: true,
+                    outputVolume: 0.7,
+                    activationErrorCode: nil
+                )
+            },
+            networkProbe: {
+                NetworkProbeResult(
+                    connectionKind: .wifi,
+                    tier: .t1Optimal,
+                    rttMs: 42,
+                    httpProtocol: .http3,
+                    healthyAPIKeyCount: 1,
+                    totalAPIKeyCount: 1
+                )
+            },
+            ttsSelfTest: { _ in
+                SpeechSelfTestOutcome(
+                    didStartAudio: true,
+                    rebuildAttempts: 0,
+                    usedDefaultVoiceFallback: false,
+                    outputVolume: 0.7
+                )
+            },
+            warningHapticTrigger: { _ in }
+        )
+
+        XCTAssertNil(service.lastReport)
+        async let first = service.runHealthCheck()
+        async let second = service.runHealthCheck()
+        let (r1, r2) = await (first, second)
+
+        XCTAssertEqual(probeInvocations, 1, "concurrent first-run health checks must coalesce onto one in-flight task")
+        XCTAssertEqual(r1, r2)
+        XCTAssertFalse(service.isChecking)
+    }
 }
