@@ -1,5 +1,6 @@
 // OpenVision - MainTabView.swift
-// Main tab navigation (Vietnamese labels per PLAN.md §4.5 / N16): Trực tiếp | Lịch sử | Cài đặt.
+// Main tab navigation shell with iOS 26 Liquid Glass floating dock (Trực tiếp | Lịch sử | Cài đặt).
+// Isolates live-session badge observation in a tiny leaf view so parent tab hierarchy never redraws on TTS ticks.
 
 import SwiftUI
 
@@ -27,30 +28,36 @@ struct MainTabView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             VoiceAgentView(selectedTab: $selectedTab)
-                .tabItem { Label(Tab.live.rawValue, systemImage: Tab.live.icon) }
+                .toolbar(.hidden, for: .tabBar)
                 .tag(Tab.live)
 
             ConversationListView(selectedTab: $selectedTab)
-                .tabItem { Label(Tab.history.rawValue, systemImage: Tab.history.icon) }
+                .toolbar(.hidden, for: .tabBar)
                 .tag(Tab.history)
 
             SettingsView()
-                .tabItem { Label(Tab.settings.rawValue, systemImage: Tab.settings.icon) }
+                .toolbar(.hidden, for: .tabBar)
                 .tag(Tab.settings)
         }
-        .tint(Theme.accent)
-        .onAppear {
-            let appearance = UITabBarAppearance()
-            appearance.configureWithOpaqueBackground()
-            appearance.backgroundColor = UIColor(white: 0.05, alpha: 0.95)
-            appearance.stackedLayoutAppearance.normal.iconColor = .gray
-            appearance.stackedLayoutAppearance.normal.titleTextAttributes = [.foregroundColor: UIColor.gray]
-            let accent = UIColor(Theme.accent)
-            appearance.stackedLayoutAppearance.selected.iconColor = accent
-            appearance.stackedLayoutAppearance.selected.titleTextAttributes = [.foregroundColor: accent]
-            UITabBar.appearance().standardAppearance = appearance
-            UITabBar.appearance().scrollEdgeAppearance = appearance
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            FloatingDockBridge(selectedTab: $selectedTab)
         }
+        .tint(Theme.accent)
+        .background(Theme.bg.ignoresSafeArea())
+    }
+}
+
+/// Tiny leaf view observing only low-frequency voice/TTS active flags (never `ReadingEngine.currentWordRange`).
+private struct FloatingDockBridge: View {
+    @Binding var selectedTab: MainTabView.Tab
+    @ObservedObject private var voiceCommandService = VoiceCommandService.shared
+    @ObservedObject private var ttsService = TTSService.shared
+
+    var body: some View {
+        LiquidGlassFloatingTabBar(
+            selectedTab: $selectedTab,
+            isLiveActive: voiceCommandService.isListening || ttsService.isSpeaking
+        )
     }
 }
 

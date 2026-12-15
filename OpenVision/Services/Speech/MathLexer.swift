@@ -1,10 +1,18 @@
 // OpenVision - MathLexer.swift
-// Turns a formula (LaTeX subset, Unicode math, plain ASCII) into tokens for MathParser. Pure Swift.
+// Turns a formula (LaTeX subset, Unicode math, plain ASCII) into tokens for MathParser (v4.0).
+// Pure Swift, Foundation only.
+//
+// v4.0 semantic fixes:
+// - `\not` lookahead (`\not\in` -> `notin`, `\not\parallel` -> `nparallel`, `\not=` -> `neq`, `\not\subset` -> `nsubset`).
+// - `\|`, `\lVert`, `\rVert`, `\Vert` -> `normbar` (no longer lexed as `\parallel` or `|`!).
+// - `\hat` kept distinct from `\widehat` (unit vectors `\hat{i}` & estimators `\hat{\beta}` vs angle `\widehat{ABC}`).
+// - `\cancel`, `\underbrace`, `\overbrace` preserved as real commands (no longer silently dropped!).
+// - Added `\Leftarrow`, `\mapsto`, `\lfloor/\rfloor`, `\lceil/\rceil`, `\langle/\rangle`, `\xrightarrow`, `\stackrel`, `\nabla`.
 
 import Foundation
 
-struct MathToken: Equatable {
-    enum TextStyle: Equatable {
+struct MathToken: Equatable, Sendable {
+    enum TextStyle: Equatable, Sendable {
         /// `\text{…}`, `\mbox{…}`: words.
         case words
         /// `\mathrm{…}`: upright letters (a unit, the "d" of dx).
@@ -13,7 +21,7 @@ struct MathToken: Equatable {
         case operatorName
     }
 
-    enum Kind: Equatable {
+    enum Kind: Equatable, Sendable {
         /// Digits with "." as the decimal separator ("2,5" and "2{,}5" become "2.5").
         case number(String)
         /// One ASCII letter.
@@ -22,7 +30,7 @@ struct MathToken: Equatable {
         case greek(String)
         /// A run of letters that contains a non-ASCII letter: a Vietnamese word inside a formula.
         case word(String)
-        /// A LaTeX command without the backslash, aliases resolved ("leq" → "le", "dfrac" → "frac").
+        /// A LaTeX command without the backslash, aliases resolved ("leq" -> "le", "dfrac" -> "frac").
         /// Environments come as "begin:cases" / "end:cases"; `\left.` / `\right.` as "leftdot" / "rightdot".
         case command(String)
         /// Raw content of `\text{…}`, `\mathrm{…}`, `\operatorname{…}`.
@@ -78,16 +86,17 @@ enum MathLexer {
     /// Every Greek letter name an identifier can hold ("alpha", "Delta", "Alpha").
     static let greekLetterNames: Set<String> = Set(greekNames.values).union(greekCharacters.values)
 
-    /// Command aliases → canonical name.
+    /// Command aliases -> canonical name.
     static let aliases: [String: String] = [
         "leq": "le", "leqslant": "le", "leqq": "le", "geq": "ge", "geqslant": "ge", "geqq": "ge",
         "ne": "neq", "rightarrow": "to", "longrightarrow": "to", "Longrightarrow": "Rightarrow",
-        "implies": "Rightarrow", "iff": "Leftrightarrow", "Longleftrightarrow": "Leftrightarrow",
+        "implies": "Rightarrow", "Longleftarrow": "Leftarrow", "longmapsto": "mapsto",
+        "iff": "Leftrightarrow", "Longleftrightarrow": "Leftrightarrow",
         "leftrightarrow": "Leftrightarrow", "cdot": "times", "ast": "times", "bullet": "times",
         "dfrac": "frac", "tfrac": "frac", "cfrac": "frac", "varnothing": "emptyset", "wedge": "land",
         "vee": "lor", "lnot": "neg", "ldots": "dots", "cdots": "dots", "dotsc": "dots", "dotsb": "dots",
         "vdots": "dots", "subseteq": "subset", "subseteqq": "subset", "subsetneq": "subset",
-        "supseteq": "supset", "hat": "widehat", "overrightarrow": "vec", "overleftrightarrow": "vec",
+        "nsubseteq": "nsubset", "supseteq": "supset", "overrightarrow": "vec", "overleftrightarrow": "vec",
         "bar": "overline", "bigtriangleup": "triangle", "vartriangle": "triangle", "measuredangle": "angle",
         "bot": "perp", "simeq": "cong", "backsim": "sim", "thickapprox": "approx", "backslash": "setminus",
         "degree": "circ",
@@ -96,11 +105,12 @@ enum MathLexer {
     ]
 
     /// Commands that only change spacing or size: skipped.
+    /// NOTE: `\cancel`, `\underbrace`, `\overbrace` are NO LONGER ignored — parsed into real AST nodes!
     static let ignoredCommands: Set<String> = [
         "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits", "nonumber",
         "notag", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl",
         "Biggr", "middle", "hfill", "centering", "phantom", "boxed", "color", "mathstrut", "strut",
-        "cancel", "underline", "underbrace", "overbrace",
+        "underline",
     ]
 
     static let spacingCommands: Set<String> = ["quad", "qquad", "enspace", "thinspace", "medspace", "thickspace", "space"]
@@ -114,29 +124,36 @@ enum MathLexer {
     /// Commands whose single braced argument is dropped with them (they only style the output).
     static let commandsWithIgnoredArgument: Set<String> = ["color", "label", "tag", "phantom", "hspace", "vspace"]
 
-    /// Unicode math characters → the equivalent LaTeX source (lexed again).
+    /// Unicode math characters -> the equivalent LaTeX source (lexed again).
     static let unicodeReplacements: [Character: String] = [
         "≤": "\\le ", "⩽": "\\le ", "≥": "\\ge ", "⩾": "\\ge ", "≠": "\\neq ", "≈": "\\approx ",
         "×": "\\times ", "÷": "\\div ", "±": "\\pm ", "∓": "\\mp ", "∞": "\\infty ", "∫": "\\int ",
         "∬": "\\iint ", "∭": "\\iiint ", "∮": "\\oint ", "∑": "\\sum ", "Σ": "\\sum ", "∏": "\\prod ",
-        "Π": "\\prod ", "→": "\\to ", "⟶": "\\to ", "⇒": "\\Rightarrow ", "⟹": "\\Rightarrow ",
+        "Π": "\\prod ", "→": "\\to ", "⟶": "\\to ", "↦": "\\mapsto ", "⇒": "\\Rightarrow ", "⟹": "\\Rightarrow ",
+        "⇐": "\\Leftarrow ", "⟸": "\\Leftarrow ",
         "⇔": "\\Leftrightarrow ", "⟺": "\\Leftrightarrow ", "↔": "\\Leftrightarrow ", "∈": "\\in ",
-        "∉": "\\notin ", "⊂": "\\subset ", "⊆": "\\subset ", "⊃": "\\supset ", "⊇": "\\supset ",
+        "∉": "\\notin ", "⊂": "\\subset ", "⊆": "\\subset ", "⊄": "\\nsubset ", "⊈": "\\nsubset ",
+        "⊃": "\\supset ", "⊇": "\\supset ",
         "∪": "\\cup ", "∩": "\\cap ", "∅": "\\emptyset ", "∖": "\\setminus ", "°": "^\\circ ",
         "º": "^\\circ ", "·": "\\times ", "⋅": "\\times ", "∙": "\\times ", "∗": "*", "−": "-", "–": "-",
         "′": "'", "″": "''", "‴": "'''", "∠": "\\angle ", "△": "\\triangle ", "⊥": "\\perp ",
-        "∥": "\\parallel ", "∦": "\\nparallel ", "∼": "\\sim ", "∽": "\\sim ", "≅": "\\cong ", "≡": "\\equiv ", "∀": "\\forall ",
+        "∥": "\\parallel ", "∦": "\\nparallel ", "‖": "\\Vert ", "∼": "\\sim ", "∽": "\\sim ",
+        "≅": "\\cong ", "≡": "\\equiv ", "≢": "\\nequiv ", "∀": "\\forall ",
         "∃": "\\exists ", "∄": "\\nexists ", "¬": "\\neg ", "∧": "\\land ", "∨": "\\lor ", "∘": "\\circ ",
-        "…": "\\dots ", "⋯": "\\dots ", "∂": "\\partial ", "ℝ": "\\mathbb{R}", "ℕ": "\\mathbb{N}",
-        "ℤ": "\\mathbb{Z}", "ℚ": "\\mathbb{Q}", "ℂ": "\\mathbb{C}", "∣": "\\mid ", "√": "\\sqrt ",
+        "…": "\\dots ", "⋯": "\\dots ", "∂": "\\partial ", "∇": "\\nabla ",
+        "ℝ": "\\mathbb{R}", "ℕ": "\\mathbb{N}", "ℤ": "\\mathbb{Z}", "ℚ": "\\mathbb{Q}", "ℂ": "\\mathbb{C}",
+        "𝔼": "\\mathbb{E}", "ℙ": "\\mathbb{P}",
+        "∣": "\\mid ", "√": "\\sqrt ",
         "∛": "\\sqrt[3]", "∜": "\\sqrt[4]", "½": "\\frac{1}{2}", "⅓": "\\frac{1}{3}", "⅔": "\\frac{2}{3}",
         "¼": "\\frac{1}{4}", "¾": "\\frac{3}{4}", "⅕": "\\frac{1}{5}", "⅙": "\\frac{1}{6}",
-        "⅛": "\\frac{1}{8}", "⟨": "(", "⟩": ")", "：": ":", "；": ";", "，": ",",
+        "⅛": "\\frac{1}{8}", "⟨": "\\langle ", "⟩": "\\rangle ",
+        "⌊": "\\lfloor ", "⌋": "\\rfloor ", "⌈": "\\lceil ", "⌉": "\\rceil ",
+        "：": ":", "；": ";", "，": ",",
     ]
 
     static let superscripts: [Character: Character] = [
         "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
-        "⁺": "+", "⁻": "-", "⁼": "=", "⁽": "(", "⁾": ")", "ⁿ": "n", "ⁱ": "i", "ˣ": "x", "ᵏ": "k",
+        "⁺": "+", "⁻": "-", "⁼": "=", "⁽": "(", "⁾": ")", "ⁿ": "n", "ⁱ": "i", "ˣ": "x", "ᵏ": "k", "ᵀ": "T",
     ]
 
     static let subscripts: [Character: Character] = [
@@ -167,7 +184,6 @@ enum MathLexer {
         var i = 0
         var tokens: [MathToken] = []
         var spacePending = false
-        /// Guards the re-lexing of Unicode replacements (they never contain themselves, but be safe).
         var replacementDepth = 0
 
         init(chars: [Character], decimalComma: Bool) {
@@ -196,12 +212,10 @@ enum MathLexer {
                 } else if MathLexer.isDigit(c) {
                     lexNumber()
                 } else if MathLexer.superscripts[c] != nil {
-                    // Checked before letters: "ⁿ" and "ₙ" are letters to Unicode.
                     lexScript(table: MathLexer.superscripts, marker: "^")
                 } else if MathLexer.subscripts[c] != nil {
                     lexScript(table: MathLexer.subscripts, marker: "_")
                 } else if let replacement = MathLexer.unicodeReplacements[c] {
-                    // Also before letters: "ℝ", "º", "Σ" are letters to Unicode.
                     i += 1
                     relex(replacement)
                 } else if let greek = MathLexer.greekCharacters[c] {
@@ -212,14 +226,12 @@ enum MathLexer {
                 } else if MathLexer.symbolCharacters.contains(c) {
                     lexSymbol(c)
                 } else {
-                    // Quotes, "?", "#", emoji…: not math. Keep a word boundary.
                     spacePending = true
                     i += 1
                 }
             }
         }
 
-        /// Lex a replacement string in place, keeping the pending space for its first token.
         mutating func relex(_ source: String) {
             guard replacementDepth < 4 else { return }
             var inner = Scanner(chars: Array(source), decimalComma: decimalComma)
@@ -272,8 +284,6 @@ enum MathLexer {
         }
 
         mutating func lexLetters() {
-            // A run of letters (Greek excluded). ASCII-only runs become single letters; a run with
-            // a Vietnamese letter is one word ("nếu", "hoặc").
             var j = i
             var hasNonASCII = false
             while j < chars.count, chars[j].isLetter, MathLexer.greekCharacters[chars[j]] == nil {
@@ -319,7 +329,6 @@ enum MathLexer {
             let (canonical, used) = MathLexer.canonicalNumber(groups: groups, separators: separators,
                                                               decimalComma: decimalComma)
             emit(.number(canonical))
-            // Re-scan whatever the canonical form did not use (e.g. "1,2,3" → "1" then ", 2, 3").
             if used < groups.count {
                 var k = i + groups[0].count
                 for n in 1..<used { k += separators[n - 1].count + groups[n].count }
@@ -345,9 +354,9 @@ enum MathLexer {
             case ",", ";", ":", "!", " ", ">": spacePending = true
             case "{": emit(.command("lbrace"))
             case "}": emit(.command("rbrace"))
-            case "|": emit(.command("parallel"))
+            case "|": emit(.command("normbar"))
             case "%": emit(.symbol("%"))
-            default: spacePending = true  // \$ \# \& \_ \( \) \[ \] and anything else
+            default: spacePending = true
             }
         }
 
@@ -355,7 +364,6 @@ enum MathLexer {
             while i < chars.count, chars[i].isWhitespace { i += 1 }
         }
 
-        /// Raw content of a balanced {…} group starting at `i` (nil when there is none).
         mutating func readRawGroup() -> String? {
             skipSpaces()
             guard i < chars.count, chars[i] == "{" else { return nil }
@@ -364,7 +372,7 @@ enum MathLexer {
             var content: [Character] = []
             while j < chars.count {
                 let c = chars[j]
-                if c == "\\", j + 1 < chars.count { // keep escaped braces as text
+                if c == "\\", j + 1 < chars.count {
                     if depth >= 1 { content.append(chars[j + 1]) }
                     j += 2
                     continue
@@ -385,7 +393,54 @@ enum MathLexer {
             return String(content)
         }
 
+        /// Handles `\not` negation lookahead (`\not\in`, `\not\parallel`, `\not=`, `\not\subset`, `\not\equiv`).
+        mutating func handleNotLookahead() {
+            let saved = i
+            skipSpaces()
+            guard i < chars.count else {
+                i = saved
+                emit(.command("neg"))
+                return
+            }
+            let c = chars[i]
+            if c == "=" {
+                i += 1
+                emit(.command("neq"))
+                return
+            }
+            if c == "∈" { i += 1; emit(.command("notin")); return }
+            if c == "∥" { i += 1; emit(.command("nparallel")); return }
+            if c == "⊂" || c == "⊆" { i += 1; emit(.command("nsubset")); return }
+            if c == "≡" { i += 1; emit(.command("nequiv")); return }
+            if c == "\\", i + 1 < chars.count, MathLexer.isASCIILetter(chars[i + 1]) {
+                var j = i + 1
+                while j < chars.count, MathLexer.isASCIILetter(chars[j]) { j += 1 }
+                let rawNext = String(chars[(i + 1)..<j])
+                let canonical = MathLexer.aliases[rawNext] ?? rawNext
+                switch canonical {
+                case "in":
+                    i = j; emit(.command("notin")); return
+                case "parallel":
+                    i = j; emit(.command("nparallel")); return
+                case "subset":
+                    i = j; emit(.command("nsubset")); return
+                case "equiv":
+                    i = j; emit(.command("nequiv")); return
+                case "equals":
+                    i = j; emit(.command("neq")); return
+                default:
+                    break
+                }
+            }
+            i = saved
+            emit(.command("neg"))
+        }
+
         mutating func handleCommand(_ rawName: String) {
+            if rawName == "not" {
+                handleNotLookahead()
+                return
+            }
             let name = MathLexer.aliases[rawName] ?? rawName
             if name == "left" || name == "right" {
                 skipSpaces()
@@ -393,7 +448,7 @@ enum MathLexer {
                     i += 1
                     emit(.command(name == "left" ? "leftdot" : "rightdot"))
                 }
-                return  // the delimiter itself is lexed next
+                return
             }
             if MathLexer.commandsWithIgnoredArgument.contains(name) {
                 _ = readRawGroup()
@@ -423,8 +478,10 @@ enum MathLexer {
                 return
             }
             switch name {
-            case "lvert", "rvert", "vert", "lVert", "rVert", "Vert":
+            case "lvert", "rvert", "vert":
                 emit(.symbol("|"))
+            case "lVert", "rVert", "Vert":
+                emit(.command("normbar"))
             case "lbrack":
                 emit(.symbol("["))
             case "rbrack":
@@ -467,8 +524,6 @@ enum MathLexer {
                 return (groups[0], 1)
             }
         }
-        // Several separators: thousands groups, optionally ending with a decimal part
-        // ("1.000.000", "1,000,000", "1.000,5", "1,000.5").
         let thousandsSeparator = separators[0]
         guard thousandsSeparator != "{,}", leadOK else { return (groups[0], 1) }
         var integer = groups[0]

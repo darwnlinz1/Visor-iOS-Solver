@@ -1,15 +1,13 @@
 // OpenVision - VoiceSettingsView.swift
-// Voice: wake word, microphone, listening language, answer voices (one per language), speed.
+// Voice: wake word, microphone, listening language, offline SpeechAnalyzer status, answer voices, speed.
+// Refreshes `ReadingEngine.shared` whenever speechRate or selected voices change (fixes §3 audit).
 
 import SwiftUI
 import AVFoundation
 
 struct VoiceSettingsView: View {
-    // MARK: - Environment
-
     @EnvironmentObject var settingsManager: SettingsManager
-
-    // MARK: - Helpers
+    @ObservedObject private var voiceService = VoiceCommandService.shared
 
     private func voiceName(_ identifier: String?, language: String) -> String {
         if let identifier, let voice = AVSpeechSynthesisVoice(identifier: identifier) {
@@ -17,8 +15,6 @@ struct VoiceSettingsView: View {
         }
         return TTSService.bestVoice(for: language).map { "Tự động · \($0.name)" } ?? "Tự động"
     }
-
-    // MARK: - Body
 
     var body: some View {
         Form {
@@ -43,7 +39,7 @@ struct VoiceSettingsView: View {
                 Text("Nói \"\(settingsManager.settings.wakeWord)\" rồi hỏi tự do, tiếng Việt hay tiếng Anh. Các cách đọc như \"ô kê vi dơn\" cũng được nhận.")
             }
 
-            // Listening
+            // Listening & Offline Speech Status
             Section {
                 Toggle(isOn: $settingsManager.settings.preferGlassesMic) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -66,10 +62,20 @@ struct VoiceSettingsView: View {
                     Text("1 phút").tag(TimeInterval(60))
                     Text("2 phút").tag(TimeInterval(120))
                 }
+
+                if let offlineWarn = voiceService.offlineSpeechWarning {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(Theme.warning)
+                        Text(offlineWarn)
+                            .font(.caption)
+                            .foregroundColor(Theme.warning)
+                    }
+                }
             } header: {
-                Text("Nghe")
+                Text("Nghe & Lệnh ngoại tuyến (PTT 6s)")
             } footer: {
-                Text("iOS chỉ nhận dạng một ngôn ngữ một lúc: chọn ngôn ngữ bạn hỏi nhiều nhất. Câu trả lời luôn theo ngôn ngữ của câu hỏi. Đổi ngôn ngữ nghe có hiệu lực ở lần gọi tiếp theo.")
+                Text("Khi đang đọc lời giải, nhấn giữ nút kính mở 6 giây mic PTT offline cho các lệnh như \"đọc lại bước 2\", \"đọc bảng biến thiên\", \"kiểm tra kết nối\".")
             }
 
             // Answer voices
@@ -88,7 +94,7 @@ struct VoiceSettingsView: View {
                 }
 
                 NavigationLink {
-                    VoiceSelectionView(languagePrefix: "en", title: "English voice",
+                    VoiceSelectionView(languagePrefix: "en", title: "Giọng tiếng Anh",
                                        sample: "Hello! The answer to this question is x equals 2.",
                                        selection: $settingsManager.settings.selectedVoiceIdentifier)
                 } label: {
@@ -114,7 +120,7 @@ struct VoiceSettingsView: View {
             } header: {
                 Text("Giọng đọc câu trả lời")
             } footer: {
-                Text("Mỗi câu được đọc bằng giọng đúng ngôn ngữ của nó. Công thức được đọc thành lời (\"x bình phương\", \"bằng\", \"phần\").")
+                Text("Mỗi câu được đọc bằng giọng đúng ngôn ngữ của nó. Tốc độ Trắc nghiệm & Tự luận riêng được chỉnh trong Cài đặt → Đọc câu trả lời.")
             }
 
             // Feedback
@@ -128,6 +134,15 @@ struct VoiceSettingsView: View {
         }
         .navigationTitle("Giọng nói")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: settingsManager.settings.speechRate) { _, _ in
+            ReadingEngine.shared.refreshConfigFromSettings()
+        }
+        .onChange(of: settingsManager.settings.selectedVietnameseVoiceIdentifier) { _, _ in
+            ReadingEngine.shared.refreshConfigFromSettings()
+        }
+        .onChange(of: settingsManager.settings.selectedVoiceIdentifier) { _, _ in
+            ReadingEngine.shared.refreshConfigFromSettings()
+        }
     }
 }
 

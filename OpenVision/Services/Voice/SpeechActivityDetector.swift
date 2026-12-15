@@ -1,12 +1,25 @@
 // OpenVision - SpeechActivityDetector.swift
-// Thread-safe acoustic voice-activity detection (Silero VAD via CoreML) for end-of-turn.
-// Fixes concurrency data races (P1-6): all shared state is synchronized under `lock`,
-// Silero LSTM state resets on route changes, and the converted PCM buffer is reused to avoid
-// heap allocations on the Core Audio real-time render thread.
+// Real-time-safe acoustic voice-activity detection (Silero VAD via CoreML) for end-of-turn (v4.0 A-02).
+// - ZERO `NSLock`, ZERO `AVAudioConverter`, and ZERO heap allocations on the Core Audio render thread!
+// - `feed(_:)` copies raw PCM samples in O(1) into `LockFreeAudioRingBuffer`.
+// - Dedicated background consumer Task handles resampling (`AVAudioConverter`) and Silero VAD streaming.
 
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
+import Synchronization
 import FluidAudio
+
+private final class SpeechVADOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didTrigger = false
+    func takeOnce() -> Bool {
+        lock.withLock {
+            if didTrigger { return false }
+            didTrigger = true
+            return true
+        }
+    }
+}
 
 final class SpeechActivityDetector: @unchecked Sendable {
 
@@ -15,25 +28,18 @@ final class SpeechActivityDetector: @unchecked Sendable {
     var onSpeechStart: (@MainActor () -> Void)?
     var onSpeechEnd: (@MainActor () -> Void)?
 
-    // MARK: - State
+    // MARK: - Lock-Free State
 
     var isAvailable: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isAvailable
+        isActiveAtomic.load(ordering: .acquiring)
     }
 
-    private let lock = NSLock()
-    private var _isAvailable = false
-    private var needsStateReset = false
-    private var pending: [Float] = []
-    private var converter: AVAudioConverter?
-    private var converterInputFormat: AVAudioFormat?
-    private var reusableOutBuffer: AVAudioPCMBuffer?
+    private let ringBuffer = LockFreeAudioRingBuffer(requestedCapacity: 32_768)
+    private let isActiveAtomic = Atomic<Bool>(false)
+    private let resetRequestedAtomic = Atomic<Bool>(false)
 
-    private var vad: VadManager?
-    private var chunks: AsyncStream<[Float]>.Continuation?
     private var consumerTask: Task<Void, Never>?
+    private var vad: VadManager?
 
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -53,111 +59,152 @@ final class SpeechActivityDetector: @unchecked Sendable {
             manager = try await VadManager(config: VadConfig(defaultThreshold: 0.6))
         } catch {
             AppLog.warning(.voice, "[VAD] Unavailable, falling back to timer-based end-of-turn: \(error.localizedDescription)")
-            markUnavailable()
+            isActiveAtomic.store(false, ordering: .releasing)
             return
         }
 
-        let (stream, continuation) = AsyncStream<[Float]>.makeStream(
-            bufferingPolicy: .bufferingNewest(8)
-        )
-        markReady(manager: manager, continuation: continuation)
-        AppLog.info(.voice, "[VAD] Ready — acoustic end-of-turn active (threshold 0.6)")
+        vad = manager
+        ringBuffer.reset()
+        resetRequestedAtomic.store(false, ordering: .relaxed)
+        isActiveAtomic.store(true, ordering: .releasing)
+        AppLog.info(.voice, "[VAD] Ready — lock-free SPSC ring buffer + acoustic end-of-turn active (threshold 0.6)")
 
-        consumerTask = Task { [weak self] in
-            var state = await manager.makeStreamState()
-            for await chunk in stream {
-                guard !Task.isCancelled else { break }
-                if let self, self.consumeStateResetFlag() {
-                    state = await manager.makeStreamState()
+        let target = targetFormat
+        consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await self.runConsumerLoop(manager: manager, targetFormat: target)
+        }
+    }
+
+    func stop() {
+        isActiveAtomic.store(false, ordering: .releasing)
+        consumerTask?.cancel()
+        consumerTask = nil
+        ringBuffer.reset()
+        resetRequestedAtomic.store(false, ordering: .relaxed)
+        vad = nil
+    }
+
+    func reset() {
+        resetRequestedAtomic.store(true, ordering: .releasing)
+    }
+
+    // MARK: - Audio Input (Core Audio Real-Time Render Thread — O(1), Zero Locks, Zero Allocations)
+
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        guard isActiveAtomic.load(ordering: .acquiring) else { return }
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return }
+
+        ringBuffer.updateSampleRate(buffer.format.sampleRate)
+        if let floatData = buffer.floatChannelData?[0] {
+            ringBuffer.write(from: floatData, count: frames)
+        } else if let int16Data = buffer.int16ChannelData?[0] {
+            ringBuffer.write(fromInt16: int16Data, count: frames)
+        }
+    }
+
+    // MARK: - Background Consumer Loop (Owns AVAudioConverter & Silero VAD State Exclusively)
+
+    private func runConsumerLoop(manager: VadManager, targetFormat: AVAudioFormat?) async {
+        guard let targetFormat else { return }
+        let targetRate = Int(targetFormat.sampleRate.rounded())
+        let readBlockSize = 2048
+        var scratch = [Float](repeating: 0, count: readBlockSize)
+        var pending: [Float] = []
+        pending.reserveCapacity(VadManager.chunkSize * 4)
+
+        var converter: AVAudioConverter?
+        var converterSourceRate: Int = 0
+        var reusableInBuffer: AVAudioPCMBuffer?
+        var reusableOutBuffer: AVAudioPCMBuffer?
+        var state = await manager.makeStreamState()
+
+        while !Task.isCancelled && isActiveAtomic.load(ordering: .acquiring) {
+            if resetRequestedAtomic.exchange(false, ordering: .acquiringAndReleasing) {
+                ringBuffer.discardAllUnread()
+                pending.removeAll(keepingCapacity: true)
+                converter = nil
+                converterSourceRate = 0
+                reusableInBuffer = nil
+                reusableOutBuffer = nil
+                state = await manager.makeStreamState()
+            }
+
+            let readCount = scratch.withUnsafeMutableBufferPointer { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return ringBuffer.read(into: base, maxCount: readBlockSize)
+            }
+
+            guard readCount > 0 else {
+                // 15 ms idle sleep: ~0% CPU when quiet, well under 32 ms Silero VAD frame period.
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                continue
+            }
+
+            let sourceRate = ringBuffer.sampleRateHz
+            guard sourceRate > 0 else { continue }
+
+            if sourceRate == targetRate {
+                pending.append(contentsOf: scratch[0..<readCount])
+            } else {
+                if converter == nil || converterSourceRate != sourceRate {
+                    if let sourceFormat = AVAudioFormat(
+                        commonFormat: .pcmFormatFloat32,
+                        sampleRate: Double(sourceRate),
+                        channels: 1,
+                        interleaved: false
+                    ) {
+                        converter = AVAudioConverter(from: sourceFormat, to: targetFormat)
+                        converterSourceRate = sourceRate
+                        reusableInBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(readBlockSize))
+                        let ratio = Double(targetRate) / Double(sourceRate)
+                        let outCap = AVAudioFrameCount(Double(readBlockSize) * ratio) + 512
+                        reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap)
+                    }
                 }
+
+                if let converter, let inBuf = reusableInBuffer, let outBuf = reusableOutBuffer,
+                   let inPtr = inBuf.floatChannelData?[0] {
+                    inBuf.frameLength = AVAudioFrameCount(readCount)
+                    scratch.withUnsafeBufferPointer { src in
+                        if let srcBase = src.baseAddress {
+                            inPtr.update(from: srcBase, count: readCount)
+                        }
+                    }
+                    outBuf.frameLength = 0
+                    let once = SpeechVADOnceFlag()
+                    var convError: NSError?
+                    converter.convert(to: outBuf, error: &convError) { _, status in
+                        guard once.takeOnce() else {
+                            status.pointee = .noDataNow
+                            return nil
+                        }
+                        status.pointee = .haveData
+                        return inBuf
+                    }
+                    if convError == nil, outBuf.frameLength > 0, let outPtr = outBuf.floatChannelData?[0] {
+                        let outCount = Int(outBuf.frameLength)
+                        pending.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: outCount))
+                    }
+                }
+            }
+
+            while pending.count >= VadManager.chunkSize {
+                guard !Task.isCancelled else { break }
+                let chunk = Array(pending.prefix(VadManager.chunkSize))
+                pending.removeFirst(VadManager.chunkSize)
                 do {
                     let result = try await manager.processStreamingChunk(chunk, state: state)
                     state = result.state
                     if let event = result.event {
-                        await self?.deliver(event)
+                        await deliver(event)
                     }
                 } catch {
                     AppLog.warning(.voice, "[VAD] Chunk failed: \(error.localizedDescription)")
                 }
             }
         }
-    }
-
-    func stop() {
-        lock.lock()
-        let continuation = chunks
-        chunks = nil
-        _isAvailable = false
-        needsStateReset = false
-        pending.removeAll()
-        converter = nil
-        converterInputFormat = nil
-        reusableOutBuffer = nil
-        lock.unlock()
-
-        continuation?.finish()
-        consumerTask?.cancel()
-        consumerTask = nil
-        vad = nil
-    }
-
-    func reset() {
-        lock.lock()
-        pending.removeAll()
-        converter = nil
-        converterInputFormat = nil
-        reusableOutBuffer = nil
-        needsStateReset = true
-        lock.unlock()
-    }
-
-    // MARK: - Audio input (Core Audio render thread)
-
-    func feed(_ buffer: AVAudioPCMBuffer) {
-        guard let targetFormat else { return }
-        lock.lock()
-        let active = _isAvailable
-        let continuation = chunks
-        lock.unlock()
-        guard active, let continuation else { return }
-
-        guard let converted = convert(buffer, to: targetFormat) else { return }
-
-        var ready: [[Float]] = []
-        lock.lock()
-        pending.append(contentsOf: converted)
-        while pending.count >= VadManager.chunkSize {
-            ready.append(Array(pending.prefix(VadManager.chunkSize)))
-            pending.removeFirst(VadManager.chunkSize)
-        }
-        lock.unlock()
-
-        for chunk in ready { continuation.yield(chunk) }
-    }
-
-    // MARK: - Private
-
-    private func markUnavailable() {
-        lock.lock()
-        _isAvailable = false
-        lock.unlock()
-    }
-
-    private func markReady(manager: VadManager, continuation: AsyncStream<[Float]>.Continuation) {
-        lock.lock()
-        vad = manager
-        chunks = continuation
-        _isAvailable = true
-        needsStateReset = false
-        lock.unlock()
-    }
-
-    private func consumeStateResetFlag() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let flag = needsStateReset
-        needsStateReset = false
-        return flag
     }
 
     @MainActor
@@ -170,45 +217,5 @@ final class SpeechActivityDetector: @unchecked Sendable {
             AppLog.debug(.voice, "[VAD] speechEnd")
             onSpeechEnd?()
         }
-    }
-
-    private func convert(_ buffer: AVAudioPCMBuffer, to target: AVAudioFormat) -> [Float]? {
-        let ratio = target.sampleRate / max(1.0, buffer.format.sampleRate)
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
-        guard capacity > 0 else { return nil }
-
-        lock.lock()
-        if converterInputFormat != buffer.format {
-            converter = AVAudioConverter(from: buffer.format, to: target)
-            converterInputFormat = buffer.format
-        }
-        guard let converter else { lock.unlock(); return nil }
-
-        if reusableOutBuffer == nil || (reusableOutBuffer?.frameCapacity ?? 0) < capacity {
-            reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)
-        }
-        guard let out = reusableOutBuffer else { lock.unlock(); return nil }
-        out.frameLength = 0
-
-        var consumed = false
-        var error: NSError?
-        converter.convert(to: out, error: &error) { _, status in
-            if consumed {
-                status.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            status.pointee = .haveData
-            return buffer
-        }
-
-        let result: [Float]?
-        if error == nil, out.frameLength > 0, let channel = out.floatChannelData?[0] {
-            result = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
-        } else {
-            result = nil
-        }
-        lock.unlock()
-        return result
     }
 }

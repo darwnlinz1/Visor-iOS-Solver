@@ -1,15 +1,20 @@
 // OpenVision - MathPrettyText.swift
-// Pure Foundation lightweight LaTeX-to-Unicode prettifier for native SwiftUI Text (PLAN.md §4.5, T6.1).
-// Replaces the heavy KaTeX + WKWebView bundle with crisp inline Unicode math rendering.
+// Pure Foundation lightweight LaTeX-to-Unicode prettifier for native SwiftUI Text (PLAN.md §4.5, T6.1, v4.0).
+// Fixes set braces `\{ \}`, word-boundary command stripping (`\left` vs `\leftrightarrow`, `\big` vs `\bigtriangleup`),
+// combining overlines (`\overline{z}` -> `z̄`), array column specs (`{l}`, `{cc}`), and university notation.
 
 import Foundation
 
 enum MathPrettyText {
+    private static let escapedLBraceSentinel = "\u{E001}"
+    private static let escapedRBraceSentinel = "\u{E002}"
+
     private static let superscripts: [Character: Character] = [
         "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
         "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
         "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
-        "n": "ⁿ", "i": "ⁱ", "x": "ˣ", "y": "ʸ",
+        "a": "ᵃ", "b": "ᵇ", "c": "ᶜ", "i": "ⁱ", "k": "ᵏ",
+        "m": "ᵐ", "n": "ⁿ", "t": "ᵗ", "T": "ᵀ", "x": "ˣ", "y": "ʸ",
     ]
 
     private static let subscripts: [Character: Character] = [
@@ -22,45 +27,56 @@ enum MathPrettyText {
     ]
 
     private static let symbolMap: [(String, String)] = [
-        ("\\Leftrightarrow", "⇔"), ("\\Longleftrightarrow", "⇔"),
-        ("\\Rightarrow", "⇒"), ("\\Longrightarrow", "⇒"),
-        ("\\Leftarrow", "⇐"), ("\\leftrightarrow", "↔"),
-        ("\\rightarrow", "→"), ("\\to", "→"), ("\\mapsto", "↦"),
-        ("\\leq", "≤"), ("\\le", "≤"), ("\\geq", "≥"), ("\\ge", "≥"),
+        ("\\Longleftrightarrow", "⇔"), ("\\Leftrightarrow", "⇔"),
+        ("\\Longrightarrow", "⇒"), ("\\Rightarrow", "⇒"),
+        ("\\Longleftarrow", "⇐"), ("\\Leftarrow", "⇐"),
+        ("\\longleftrightarrow", "↔"), ("\\leftrightarrow", "↔"),
+        ("\\longrightarrow", "→"), ("\\rightarrow", "→"), ("\\to", "→"), ("\\mapsto", "↦"),
+        ("\\leqslant", "≤"), ("\\leq", "≤"), ("\\le", "≤"),
+        ("\\geqslant", "≥"), ("\\geq", "≥"), ("\\ge", "≥"),
         ("\\neq", "≠"), ("\\ne", "≠"), ("\\approx", "≈"), ("\\equiv", "≡"),
-        ("\\sim", "∼"), ("\\backsim", "∼"), ("\\cong", "≅"),
+        ("\\backsim", "∼"), ("\\sim", "∼"), ("\\cong", "≅"), ("\\simeq", "≅"),
         ("\\pm", "±"), ("\\mp", "∓"), ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"),
         ("\\infty", "∞"), ("\\emptyset", "∅"), ("\\varnothing", "∅"),
         ("\\notin", "∉"), ("\\in", "∈"), ("\\subseteq", "⊆"), ("\\subset", "⊂"),
-        ("\\supseteq", "⊇"), ("\\supset", "⊃"), ("\\cup", "∪"), ("\\cap", "∩"),
-        ("\\setminus", "∖"), ("\\forall", "∀"), ("\\exists", "∃"), ("\\nexists", "∄"),
-        ("\\perp", "⊥"), ("\\nparallel", "∦"), ("\\parallel", "∥"), ("\\angle", "∠"), ("\\triangle", "△"),
-        ("\\iint", "∬"), ("\\iiint", "∭"), ("\\oint", "∮"), ("\\int", "∫"),
+        ("\\supseteq", "⊇"), ("\\supset", "⊃"), ("\\bigcup", "⋃"), ("\\bigcap", "⋂"),
+        ("\\cup", "∪"), ("\\cap", "∩"), ("\\setminus", "∖"), ("\\backslash", "∖"),
+        ("\\forall", "∀"), ("\\exists", "∃"), ("\\nexists", "∄"),
+        ("\\perp", "⊥"), ("\\bot", "⊥"), ("\\nparallel", "∦"), ("\\parallel", "∥"),
+        ("\\measuredangle", "∠"), ("\\angle", "∠"),
+        ("\\bigtriangleup", "△"), ("\\vartriangle", "△"), ("\\triangle", "△"),
+        ("\\iiint", "∭"), ("\\iint", "∬"), ("\\oint", "∮"), ("\\int", "∫"),
         ("\\sum", "∑"), ("\\prod", "∏"), ("\\partial", "∂"), ("\\nabla", "∇"),
         ("\\therefore", "∴"), ("\\because", "∵"), ("\\ldots", "…"), ("\\cdots", "⋯"), ("\\dots", "…"),
-        ("\\circ", "°"), ("\\degree", "°"), ("\\mid", "|"), ("\\lvert", "|"), ("\\rvert", "|"),
-        ("\\land", "∧"), ("\\lor", "∨"), ("\\neg", "¬"),
+        ("\\circ", "°"), ("\\degree", "°"),
+        ("\\lVert", "‖"), ("\\rVert", "‖"), ("\\Vert", "‖"), ("\\|", "‖"),
+        ("\\mid", "|"), ("\\lvert", "|"), ("\\rvert", "|"), ("\\vert", "|"),
+        ("\\langle", "⟨"), ("\\rangle", "⟩"),
+        ("\\lfloor", "⌊"), ("\\rfloor", "⌋"), ("\\lceil", "⌈"), ("\\rceil", "⌉"),
+        ("\\land", "∧"), ("\\wedge", "∧"), ("\\lor", "∨"), ("\\vee", "∨"), ("\\neg", "¬"), ("\\lnot", "¬"),
+        ("\\otimes", "⊗"), ("\\oplus", "⊕"),
         ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"),
-        ("\\epsilon", "ε"), ("\\varepsilon", "ε"), ("\\zeta", "ζ"), ("\\eta", "η"),
-        ("\\theta", "θ"), ("\\iota", "ι"), ("\\kappa", "κ"), ("\\lambda", "λ"),
+        ("\\varepsilon", "ε"), ("\\epsilon", "ε"), ("\\zeta", "ζ"), ("\\eta", "η"),
+        ("\\vartheta", "θ"), ("\\theta", "θ"), ("\\iota", "ι"), ("\\kappa", "κ"), ("\\lambda", "λ"),
         ("\\mu", "μ"), ("\\nu", "ν"), ("\\xi", "ξ"), ("\\pi", "π"),
-        ("\\rho", "ρ"), ("\\sigma", "σ"), ("\\tau", "τ"), ("\\phi", "φ"),
-        ("\\varphi", "φ"), ("\\chi", "χ"), ("\\psi", "ψ"), ("\\omega", "ω"),
+        ("\\varrho", "ρ"), ("\\rho", "ρ"), ("\\varsigma", "σ"), ("\\sigma", "σ"), ("\\tau", "τ"),
+        ("\\varphi", "φ"), ("\\phi", "φ"), ("\\chi", "χ"), ("\\psi", "ψ"), ("\\omega", "ω"),
         ("\\Gamma", "Γ"), ("\\Delta", "Δ"), ("\\Theta", "Θ"), ("\\Lambda", "Λ"),
         ("\\Xi", "Ξ"), ("\\Pi", "Π"), ("\\Sigma", "Σ"), ("\\Phi", "Φ"),
         ("\\Psi", "Ψ"), ("\\Omega", "Ω"),
-        ("\\{", "{"), ("\\}", "}"), ("\\%", "%"),
+        ("\\%", "%"),
         ("\\,", " "), ("\\;", " "), ("\\:", " "), ("\\!", ""), ("\\quad", " "), ("\\qquad", "  "),
     ]
 
     private static let blackboardMap: [String: String] = [
-        "R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ",
+        "R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ", "E": "𝔼", "P": "ℙ",
     ]
 
     private static let functionCommands: [String] = [
-        "sin", "cos", "tan", "cot", "sec", "csc",
-        "arcsin", "arccos", "arctan", "arccot",
-        "sinh", "cosh", "tanh", "log", "ln", "lg", "exp", "lim", "max", "min", "gcd", "lcm", "det",
+        "arccotg", "arcsin", "arccos", "arctan", "arccot", "arctg", "cotg",
+        "sinh", "cosh", "tanh", "sin", "cos", "tan", "cot", "sec", "csc",
+        "log", "ln", "lg", "exp", "lim", "max", "min", "gcd", "lcm", "det", "sgn", "tg",
+        "rank", "tr", "ker", "Im", "span", "dim", "Var", "Cov", "div", "rot", "grad",
     ]
 
     static func format(_ input: String) -> String {
@@ -80,15 +96,45 @@ enum MathPrettyText {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
 
-        for cmd in ["\\displaystyle", "\\textstyle", "\\left", "\\right", "\\Bigg", "\\bigg", "\\Big", "\\big"] {
-            s = s.replacingOccurrences(of: cmd, with: "")
+        // 1. Protect escaped literal set braces `\{` and `\}` BEFORE removing LaTeX grouping braces.
+        s = s.replacingOccurrences(of: "\\{", with: escapedLBraceSentinel)
+        s = s.replacingOccurrences(of: "\\}", with: escapedRBraceSentinel)
+
+        // 2. Strip sizing & layout commands ONLY on full command word boundaries (never corrupting `\leftrightarrow` or `\bigtriangleup`!).
+        s = s.replacingOccurrences(of: "\\left.", with: "")
+        s = s.replacingOccurrences(of: "\\right.", with: "")
+        for cmd in ["\\displaystyle", "\\textstyle", "\\scriptstyle", "\\scriptscriptstyle",
+                    "\\limits", "\\nolimits", "\\nonumber", "\\notag",
+                    "\\left", "\\right", "\\middle",
+                    "\\Biggl", "\\Biggr", "\\biggl", "\\biggr", "\\Bigl", "\\Bigr", "\\bigl", "\\bigr",
+                    "\\Bigg", "\\bigg", "\\Big", "\\big"] {
+            s = replaceWordCommand(cmd, with: "", in: s)
         }
 
+        // 3. Handle `\not` negation compounds before individual symbol replacements.
+        s = replaceNotCompounds(in: s)
+
+        // 4. Environments (including `{l}` / `{cc}` column specs after `\begin{array}`).
         s = replaceEnvironments(in: s)
 
+        // 5. Text / font / styling wrappers.
         for cmd in ["\\textbf", "\\textit", "\\textrm", "\\textsf", "\\texttt", "\\textnormal",
-                    "\\text", "\\mathrm", "\\mathbf", "\\mathit", "\\operatorname", "\\boxed"] {
+                    "\\text", "\\mathrm", "\\mathbf", "\\mathit", "\\mathcal", "\\mathscr",
+                    "\\mathsf", "\\mathtt", "\\boldsymbol", "\\bm", "\\operatorname", "\\boxed",
+                    "\\cancel", "\\underline"] {
             s = replaceUnaryCommand(cmd, in: s) { $0 }
+        }
+
+        s = replaceUnaryCommand("\\underbrace", in: s) { $0 }
+        s = replaceUnaryCommand("\\overbrace", in: s) { $0 }
+        s = replaceUnaryCommand("\\xrightarrow", in: s) { label in
+            let trimmed = label.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? "→" : "→(\(formatFormula(trimmed)))"
+        }
+        s = replaceBinaryCommand("\\stackrel", in: s) { top, base in
+            let b = formatFormula(base)
+            let t = formatFormula(top)
+            return t.isEmpty ? b : "\(b)(\(t))"
         }
 
         s = replaceUnaryCommand("\\mathbb", in: s) { inner in
@@ -97,11 +143,21 @@ enum MathPrettyText {
         }
 
         s = replaceUnaryCommand("\\overrightarrow", in: s) { "→\($0)" }
+        s = replaceUnaryCommand("\\overleftrightarrow", in: s) { "↔\($0)" }
         s = replaceUnaryCommand("\\vec", in: s) { "→\($0)" }
         s = replaceUnaryCommand("\\widehat", in: s) { "∠\($0)" }
-        s = replaceUnaryCommand("\\overline", in: s) { $0 }
+        s = replaceUnaryCommand("\\hat", in: s) { inner in
+            let formatted = formatFormula(inner)
+            return formatted.count == 1 ? "\(formatted)\u{0302}" : "\(formatted)^"
+        }
+        s = replaceUnaryCommand("\\overline", in: s) { inner in
+            applyOverline(formatFormula(inner))
+        }
+        s = replaceUnaryCommand("\\bar", in: s) { inner in
+            applyOverline(formatFormula(inner))
+        }
 
-        for cmd in ["\\dfrac", "\\tfrac", "\\frac"] {
+        for cmd in ["\\dfrac", "\\tfrac", "\\cfrac", "\\frac"] {
             s = replaceBinaryCommand(cmd, in: s) { num, den in
                 let n = formatFormula(num)
                 let d = formatFormula(den)
@@ -111,8 +167,10 @@ enum MathPrettyText {
             }
         }
 
-        s = replaceBinaryCommand("\\binom", in: s) { n, k in
-            "C(\(formatFormula(n)), \(formatFormula(k)))"
+        for cmd in ["\\dbinom", "\\tbinom", "\\binom"] {
+            s = replaceBinaryCommand(cmd, in: s) { n, k in
+                "C(\(formatFormula(n)), \(formatFormula(k)))"
+            }
         }
 
         s = replaceSqrt(in: s)
@@ -130,15 +188,53 @@ enum MathPrettyText {
         }
 
         s = s.replacingOccurrences(of: "^°", with: "°")
+        s = s.replacingOccurrences(of: "^{°}", with: "°")
         s = replaceScripts(in: s)
 
+        // Strip remaining LaTeX grouping braces and backslashes, then restore literal set braces `{` `}`.
         s = s.replacingOccurrences(of: "{", with: "")
         s = s.replacingOccurrences(of: "}", with: "")
         s = s.replacingOccurrences(of: "\\", with: "")
+        s = s.replacingOccurrences(of: escapedLBraceSentinel, with: "{")
+        s = s.replacingOccurrences(of: escapedRBraceSentinel, with: "}")
         return collapseSpaces(s)
     }
 
     // MARK: - Helpers
+
+    private static func applyOverline(_ formatted: String) -> String {
+        let trimmed = formatted.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.count <= 2 && !trimmed.contains(" ") {
+            var out = ""
+            for ch in trimmed {
+                out.append(ch)
+                out.append("\u{0304}")
+            }
+            return out
+        }
+        return "(\(trimmed))\u{0304}"
+    }
+
+    private static func replaceNotCompounds(in text: String) -> String {
+        var s = text
+        let compounds: [(String, String)] = [
+            ("\\not\\in", "∉"), ("\\not \\in", "∉"),
+            ("\\not\\parallel", "∦"), ("\\not \\parallel", "∦"),
+            ("\\not\\subset", "⊄"), ("\\not \\subset", "⊄"),
+            ("\\not\\subseteq", "⊈"), ("\\not \\subseteq", "⊈"),
+            ("\\not=", "≠"), ("\\not =", "≠"),
+            ("\\not\\equiv", "≢"), ("\\not \\equiv", "≢"),
+        ]
+        for (pattern, replacement) in compounds {
+            if pattern.last?.isLetter == true {
+                s = replaceWordCommand(pattern, with: replacement, in: s)
+            } else {
+                s = s.replacingOccurrences(of: pattern, with: replacement)
+            }
+        }
+        return s
+    }
 
     private static func needsParensInFraction(_ part: String) -> Bool {
         let trimmed = part.trimmingCharacters(in: .whitespaces)
@@ -154,7 +250,23 @@ enum MathPrettyText {
 
     private static func replaceEnvironments(in text: String) -> String {
         var s = text
-        for env in ["cases", "pmatrix", "bmatrix", "vmatrix", "matrix", "aligned", "array"] {
+        // Strip `\begin{array}{...}` and `\begin{tabular}{...}` together with their column alignment spec!
+        for env in ["array", "tabular"] {
+            let beginTag = "\\begin{\(env)}"
+            while let range = s.range(of: beginTag) {
+                let after = skipSpaces(in: s, from: range.upperBound)
+                if let (_, specEnd) = readBraceGroup(in: s, from: after) {
+                    s.replaceSubrange(range.lowerBound..<specEnd, with: "")
+                } else {
+                    s.replaceSubrange(range, with: "")
+                }
+            }
+            s = s.replacingOccurrences(of: "\\end{\(env)}", with: "")
+        }
+
+        for env in ["cases", "cases*", "dcases", "rcases",
+                    "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "matrix", "smallmatrix",
+                    "aligned", "aligned*", "align", "align*", "gathered", "gather", "gather*", "split"] {
             s = s.replacingOccurrences(of: "\\begin{\(env)}", with: "")
             s = s.replacingOccurrences(of: "\\end{\(env)}", with: "")
         }
@@ -209,25 +321,40 @@ enum MathPrettyText {
 
     private static func replaceBinaryCommand(_ command: String, in text: String, transform: (String, String) -> String) -> String {
         var s = text
-        while let range = s.range(of: command) {
+        var searchStart = s.startIndex
+        while searchStart < s.endIndex,
+              let range = s.range(of: command, range: searchStart..<s.endIndex) {
+            if range.upperBound < s.endIndex, s[range.upperBound].isLetter {
+                searchStart = range.upperBound
+                continue
+            }
             let afterCmd = skipSpaces(in: s, from: range.upperBound)
             guard let (first, afterFirst) = readBraceOrAtom(in: s, from: afterCmd) else {
                 s.replaceSubrange(range, with: "")
+                searchStart = range.lowerBound
                 continue
             }
             let beforeSecond = skipSpaces(in: s, from: afterFirst)
             guard let (second, afterSecond) = readBraceOrAtom(in: s, from: beforeSecond) else {
                 s.replaceSubrange(range.lowerBound..<afterFirst, with: first)
+                searchStart = range.lowerBound
                 continue
             }
             s.replaceSubrange(range.lowerBound..<afterSecond, with: transform(first, second))
+            searchStart = s.startIndex
         }
         return s
     }
 
     private static func replaceSqrt(in text: String) -> String {
         var s = text
-        while let range = s.range(of: "\\sqrt") {
+        var searchStart = s.startIndex
+        while searchStart < s.endIndex,
+              let range = s.range(of: "\\sqrt", range: searchStart..<s.endIndex) {
+            if range.upperBound < s.endIndex, s[range.upperBound].isLetter {
+                searchStart = range.upperBound
+                continue
+            }
             var cursor = skipSpaces(in: s, from: range.upperBound)
             var indexStr: String? = nil
             if cursor < s.endIndex, s[cursor] == "[" {
@@ -238,6 +365,7 @@ enum MathPrettyText {
             }
             guard let (radicand, end) = readBraceOrAtom(in: s, from: cursor) else {
                 s.replaceSubrange(range, with: "√")
+                searchStart = range.lowerBound
                 continue
             }
             let body = formatFormula(radicand)
@@ -248,9 +376,10 @@ enum MathPrettyText {
             case "4": radical = "∜"
             case let idx?: radical = "\(toSuperscript(idx) ?? idx)√"
             }
-            let simple = body.count <= 2 && !body.contains(" ")
+            let simple = body.count <= 2 && !body.contains(" ") && !body.hasPrefix("-")
             let rendered = simple ? "\(radical)\(body)" : "\(radical)(\(body))"
             s.replaceSubrange(range.lowerBound..<end, with: rendered)
+            searchStart = s.startIndex
         }
         return s
     }
@@ -285,6 +414,8 @@ enum MathPrettyText {
                     out += sub
                 } else if isSuper {
                     out += "^(\(trimmed))"
+                } else if trimmed.contains(" ") {
+                    out += "_(\(trimmed))"
                 } else {
                     out += "_\(trimmed)"
                 }

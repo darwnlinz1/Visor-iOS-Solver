@@ -1,7 +1,9 @@
 // OpenVision - MathSpeechSettingsView.swift
-// Vietnamese math reading configuration, Pronunciation Dictionary editor, and H13 Test Reader.
+// Vietnamese math reading configuration (ClearSpeak-VN v2.5 THPT + University),
+// Pronunciation Dictionary editor, and isolated 16-sample Test Reader.
 
 import SwiftUI
+import AVFoundation
 
 struct MathSpeechSettingsView: View {
     @EnvironmentObject var settingsManager: SettingsManager
@@ -9,8 +11,14 @@ struct MathSpeechSettingsView: View {
     var body: some View {
         Form {
             Section {
+                Picker("Cấp học đọc toán", selection: $settingsManager.settings.mathEducationLevel) {
+                    ForEach(MathEducationLevel.allCases, id: \.self) { level in
+                        Text(level.displayName).tag(level)
+                    }
+                }
+
                 Picker("Kiểu đọc toán", selection: $settingsManager.settings.mathVerbosity) {
-                    Text("Tự nhiên (gọn)").tag("natural")
+                    Text("Tự nhiên (chuẩn giảng bài)").tag("natural")
                     Text("Rõ ràng (đọc ngoặc, hết căn)").tag("explicit")
                 }
                 Picker("Phân số có chữ (a/b)", selection: $settingsManager.settings.symbolicFractionWord) {
@@ -26,7 +34,9 @@ struct MathSpeechSettingsView: View {
                     Text("Để nguyên chữ cái (x, b, c…)").tag("asWritten")
                 }
             } header: {
-                Text("Quy tắc đọc công thức")
+                Text("Quy tắc đọc công thức (ClearSpeak-VN v2.5)")
+            } footer: {
+                Text("Hỗ trợ đầy đủ THPT (Oxyz, bảng biến thiên, số phức) và Đại học (đạo hàm riêng, ma trận chuyển vị, tích phân kép, xác suất thống kê).")
             }
 
             Section("Tuỳ chỉnh & Kiểm tra") {
@@ -42,7 +52,7 @@ struct MathSpeechSettingsView: View {
                 NavigationLink {
                     MathSpeechTesterView()
                 } label: {
-                    Label("Thử đọc công thức (15 mẫu H13)", systemImage: "waveform")
+                    Label("Thử đọc công thức (16 mẫu THPT & ĐH)", systemImage: "waveform")
                 }
             }
         }
@@ -78,7 +88,7 @@ struct PronunciationDictionaryView: View {
                 } label: {
                     Label("Thêm vào từ điển", systemImage: "plus.circle.fill")
                 }
-                .disabled(newToken.trimmingCharacters(in: .whitespaces).isEmpty || newSpoken.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(newToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             Section("Mục đã tuỳ chỉnh (\(sortedOverrideKeys.count))") {
@@ -112,32 +122,86 @@ struct PronunciationDictionaryView: View {
         .navigationTitle("Từ điển phát âm")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Khôi phục mặc định?", isPresented: $showResetConfirm, titleVisibility: .visible) {
-            Button("Xoá mọi tuỳ chỉnh", role: .destructive) { settingsManager.settings.pronunciationOverrides = [:] }
+            Button("Xoá mọi tuỳ chỉnh", role: .destructive) {
+                settingsManager.settings.pronunciationOverrides = [:]
+                ReadingEngine.shared.refreshConfigFromSettings()
+            }
             Button("Huỷ", role: .cancel) {}
+        }
+    }
+}
+
+@MainActor
+private final class IsolatedMathPreviewSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published private(set) var isSpeaking = false
+    private let synthesizer = AVSpeechSynthesizer()
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func speak(_ text: String, settings: AppSettings) {
+        stop()
+        let cleaned = TTSService.cleanSpokenAudio(text)
+        guard !cleaned.isEmpty else { return }
+        isSpeaking = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                preferGlasses: settings.preferGlassesMic,
+                isMicActive: VoiceCommandService.shared.isListening
+            )
+            guard self.isSpeaking else { return }
+            let u = AVSpeechUtterance(string: cleaned)
+            u.voice = settings.selectedVietnameseVoiceIdentifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+                ?? TTSService.bestVoice(for: "vi-VN")
+            u.rate = max(0.20, min(0.60, settings.clampedEssayRate * Float(settings.clampedMathRateFactor)))
+            u.postUtteranceDelay = settings.clampedPauseAfterFormula
+            self.synthesizer.speak(u)
+        }
+    }
+
+    func stop() {
+        if synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        isSpeaking = false
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.isSpeaking = false
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.isSpeaking = false
         }
     }
 }
 
 struct MathSpeechTesterView: View {
     @EnvironmentObject var settingsManager: SettingsManager
-    @ObservedObject private var ttsService = TTSService.shared
+    @StateObject private var previewSpeaker = IsolatedMathPreviewSpeaker()
     @State private var formulaInput: String = "$x^2 - 5x + 6 = 0$"
 
     private static let presets: [(title: String, formula: String)] = [
         ("1. Phương trình bậc 2", "$x^2 - 5x + 6 = 0$"),
-        ("2. Phân số số", #"$\frac{3}{4}$"#),
-        ("3. Căn thức biểu thức", #"$\sqrt{x^2+1}$"#),
-        ("4. Tích phân xác định", #"$\int_0^1 x e^x\,dx$"#),
+        ("2. Phân số tổng & phạm vi", #"$\frac{1}{x+1} + 2$"#),
+        ("3. Căn thức & ngoài căn", #"$\sqrt{x^2+1} - x$"#),
+        ("4. Tích phân xác định", #"$\int_0^1 |x^2 - x|\,dx = \frac{1}{6}$"#),
         ("5. Giới hạn", #"$\lim_{x \to 0} \frac{\sin x}{x} = 1$"#),
         ("6. Lô-ga-rít", #"$\log_2 8 = 3$"#),
-        ("7. Đạo hàm", "$f'(x) = 3x^2 - 3$"),
-        ("8. Véc-tơ vuông góc", #"$\overrightarrow{AB} \perp \overrightarrow{CD}$"#),
-        ("9. Đoạn số", #"$x \in [1; 3]$"#),
-        ("10. Biệt thức Delta", #"$\Delta = b^2 - 4ac$"#),
-        ("11. Thập phân & đơn vị", "2,5 cm"),
-        ("12. Ngoặc bình phương", "$(x+1)^2$"),
-        ("13. Hệ phương trình", #"$\begin{cases} x+y=3 \\ x-y=1 \end{cases}$"#),
-        ("14. Tổ hợp", "$C_5^2 = 10$"),
+        ("7. Đạo hàm riêng (ĐH)", #"$\frac{\partial f}{\partial x} + \frac{\partial^2 z}{\partial x \partial y}$"#),
+        ("8. Hình học Oxyz & tích có hướng", #"$(Oxy): z = 0$, $d(A;(P))$, $[\vec{u}, \vec{v}]$"#),
+        ("9. Số phức & liên hợp", #"$z = x + yi$, $z + \overline{z} = 4$"#),
+        ("10. Tập nghiệm & ngoặc nhọn", #"$S = \{\frac{1}{2}; 2\}$, $x \not\in \{0\}$"#),
+        ("11. Thập phân & đơn vị", "2,05 cm"),
+        ("12. Ma trận chuyển vị & hạng (ĐH)", #"$A^T A^{-1}$, $\text{rank}(A) = 2$"#),
+        ("13. Hệ phương trình căn chỉnh", #"$\begin{cases} x &= 1 + 2t \\ y &= -1 + t \end{cases}$"#),
+        ("14. Xác suất điều kiện (ĐH)", #"$P(A|B) = 1 - P(\overline{A})$"#),
         ("15. Bất đẳng thức & số âm", #"$-3 < x \le 2$"#),
         ("16. Phân biệt (-5)² và -5²", "$(-5)^2 = 25$ còn $-5^2 = -25$"),
     ]
@@ -163,19 +227,23 @@ struct MathSpeechTesterView: View {
                 .padding(.vertical, 4)
 
                 Button {
-                    if ttsService.isSpeaking { ttsService.stop() } else { speakCurrentFormula() }
+                    if previewSpeaker.isSpeaking {
+                        previewSpeaker.stop()
+                    } else {
+                        speakCurrentFormula()
+                    }
                 } label: {
                     HStack {
                         Spacer()
-                        Image(systemName: ttsService.isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
-                        Text(ttsService.isSpeaking ? "Dừng đọc" : "Nghe thử ngay").fontWeight(.semibold)
+                        Image(systemName: previewSpeaker.isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
+                        Text(previewSpeaker.isSpeaking ? "Dừng đọc" : "Nghe thử ngay").fontWeight(.semibold)
                         Spacer()
                     }
-                    .foregroundColor(ttsService.isSpeaking ? Theme.danger : Theme.accent)
+                    .foregroundColor(previewSpeaker.isSpeaking ? Theme.danger : Theme.accent)
                 }
             }
 
-            Section("15 mẫu chuẩn H13 + ngoặc âm") {
+            Section("16 mẫu chuẩn THPT & Đại học") {
                 ForEach(Self.presets, id: \.title) { preset in
                     Button {
                         formulaInput = preset.formula
@@ -191,14 +259,11 @@ struct MathSpeechTesterView: View {
         }
         .navigationTitle("Thử đọc công thức")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear { if ttsService.isSpeaking && !ReadingEngine.shared.isActive { ttsService.stop() } }
+        .onDisappear { previewSpeaker.stop() }
     }
 
     private func speakCurrentFormula() {
-        let text = formulaInput
-        Task { @MainActor in
-            await AudioSessionManager.shared.ensurePlaybackRouteAsync(preferGlasses: settingsManager.settings.preferGlassesMic)
-            ttsService.speak(text, languageCode: "vi")
-        }
+        let spoken = VietMathSpeech.spokenText(rendered.pieces)
+        previewSpeaker.speak(spoken, settings: settingsManager.settings)
     }
 }

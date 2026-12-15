@@ -1,14 +1,16 @@
 // OpenVision - TTSService.swift
-// Self-healing text-to-speech service using AVSpeechSynthesizer + VietMathSpeech
-// (PLAN.md T3.3, T5.1, N4, N5, §14.2 Pillar 2 & 3).
+// Self-healing text-to-speech service using AVSpeechSynthesizer + VietMathSpeech (v4.0 A-05, §3D, §3E).
 //
-// Key v3.0 guarantees:
-// 1. Self-healing synthesizer: `synthesizer` is recreated (`rebuildSynthesizer`) whenever the 4.5s
-//    `didStart` watchdog detects an iOS AudioQueue `-66680` / `speechd` hang OR when
-//    `mediaServicesWereResetNotification` fires, and the stalled utterance is RETRIED (up to 2x).
-// 2. Strict Priority Separation: status cues ("đang chụp", "đang gửi ảnh", "Agent đang phân tích")
-//    run in a dedicated low-priority lane and NEVER call `stop()` on an active or starting answer.
-// 3. Delivery ACK: reports whether audio actually started on Bluetooth glasses vs phone or recovered.
+// Key v4.0 guarantees:
+// 1. Answer-Silent Watchdog (§3D): 1.8s `didStart` watchdog rebuilds `AVSpeechSynthesizer` + re-verifies
+//    live `AVAudioSession` and replays; if STILL silent at 3.6s (e.g., hung `Linh Enhanced` in `speechd`),
+//    automatically falls back to the built-in default `vi-VN` voice so answers are NEVER silent.
+// 2. DeliveryEpoch Guard (A-05): monotonic `deliveryEpoch` guards every `await` in `recoverStalledUtterance`
+//    so a stopped or superseded turn can never leak stale audio onto a new turn.
+// 3. Dual-Lane `coalesceLatest` Status Cues (§3E): newer progress milestones (`25% -> 50% -> 75% -> Done`)
+//    overwrite queued stale cues without backlog, NEVER call `stop()` on an active answer, and can defer
+//    high-priority network alerts cleanly until the next segment/step pause.
+// 4. Low-volume guard (<5%) surfacing `onLowVolumeWarning` + 400ms idle A2DP un-duck revert.
 
 import AVFoundation
 import Foundation
@@ -22,6 +24,14 @@ enum SpeechDeliveryResult: Equatable, Sendable {
     case recoveredAfterRebuild(attempts: Int)
     case failedAudioBlocked(errorCode: Int?)
     case failedStalledAfterRetries
+}
+
+/// Result of a live diagnostic self-test utterance executed through the Answer-Silent Watchdog.
+struct SpeechSelfTestOutcome: Equatable, Sendable {
+    let didStartAudio: Bool
+    let rebuildAttempts: Int
+    let usedDefaultVoiceFallback: Bool
+    let outputVolume: Float
 }
 
 /// Abstraction over `AVSpeechSynthesizer` so `ReadingEngine` can be tested deterministically.
@@ -88,6 +98,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     @Published var isPaused: Bool = false
     @Published private(set) var lastDeliveryResult: SpeechDeliveryResult = .idle
     @Published private(set) var synthesizerRebuildCount: Int = 0
+    @Published private(set) var didFallbackToDefaultVoice: Bool = false
 
     // MARK: - Callbacks
 
@@ -97,23 +108,38 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     var onWordRange: ((NSRange, String) -> Void)?
     var onPauseChanged: ((Bool) -> Void)?
 
+    /// Surfaces when `AVAudioSession.sharedInstance().outputVolume < 0.05` during answer playback.
+    var onLowVolumeWarning: ((Float) -> Void)?
+
     /// Optional hook invoked during stall recovery so `AudioSessionManager` can re-verify the glasses route.
     var onNeedAudioRouteRecovery: (() async -> AudioRouteVerification)?
 
-    // MARK: - Self-healing synthesizer driver
+    /// Injectable live output-volume provider (reads real `AVAudioSession.outputVolume` in production).
+    var outputVolumeProvider: () -> Float = {
+        AVAudioSession.sharedInstance().outputVolume
+    }
+
+    // MARK: - Self-healing synthesizer driver & Answer-Silent Watchdog (§3D)
 
     private var driverFactory: @MainActor () -> any SpeechBackendDriver
     private var driver: any SpeechBackendDriver
+    private let managesLiveAudioSession: Bool
 
-    /// Watchdog duration before treating `didStart` silence as a stalled `AVSpeechSynthesizer` (`-66680`).
-    var startWatchdogSeconds: TimeInterval = 4.5
+    /// 1.8s Answer-Silent Watchdog before treating `didStart` silence as a stalled synthesizer (`-66680`).
+    /// Attempt 1 (+1.8s): rebuild + re-verify live route. Attempt 2 (+3.6s): fallback to built-in default voice.
+    var startWatchdogSeconds: TimeInterval = 1.8
     /// Maximum automatic rebuild + replay attempts for one stalled utterance before advancing.
     var maxRecoveryRetries: Int = 2
 
-    // MARK: - Queue state
+    /// Monotonic epoch incremented on `stop()`, `handleMediaServicesReset()`, and `stopStatusCuesOnly()` (A-05).
+    private(set) var deliveryEpoch: UInt64 = 0
+    private var lowVolumeWarnedEpoch: UInt64? = nil
+
+    // MARK: - Queue & Dual-Lane State (§3E)
 
     private struct TrackedItem {
         let id: ObjectIdentifier
+        let epoch: UInt64
         let isPiece: Bool
         let isStatusCue: Bool
         let preDelay: TimeInterval
@@ -129,6 +155,27 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         let postDelay: TimeInterval
         let isPiece: Bool
         let isStatusCue: Bool
+        let forceDefaultVoice: Bool
+        let selfTestToken: UUID?
+
+        func withDefaultVoiceFallback() -> ReplaySpec {
+            ReplaySpec(
+                text: text,
+                vietnamese: vietnamese,
+                rate: rate,
+                preDelay: preDelay,
+                postDelay: postDelay,
+                isPiece: isPiece,
+                isStatusCue: isStatusCue,
+                forceDefaultVoice: true,
+                selfTestToken: selfTestToken
+            )
+        }
+    }
+
+    private struct CoalescedStatusCue: Equatable {
+        let text: String
+        let coalesceKey: String?
     }
 
     var pendingUtterances: Int { activeUtterances.count }
@@ -139,6 +186,11 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         streamingActive || !answerUtterances.isEmpty || !pieceUtterances.isEmpty
     }
 
+    /// Pending coalesced status cue waiting for the current status cue to finish (zero backlog).
+    var pendingCoalescedStatusCueText: String? { pendingCoalescedStatusCue?.text }
+    /// Count of high-priority deferred status cues waiting for the next segment pause.
+    var deferredStatusCueCount: Int { deferredStatusCues.count }
+
     private var activeUtterances = Set<ObjectIdentifier>()
     private var answerUtterances = Set<ObjectIdentifier>()
     private var pieceUtterances = Set<ObjectIdentifier>()
@@ -146,6 +198,10 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     private var queuedItems: [TrackedItem] = []
     private var startedUtterances = Set<ObjectIdentifier>()
     private var startWatchdogs: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    private var pendingCoalescedStatusCue: CoalescedStatusCue?
+    private var deferredStatusCues: [CoalescedStatusCue] = []
+    private var activeSelfTestWaiters: [UUID: CheckedContinuation<SpeechSelfTestOutcome, Never>] = [:]
 
     private var replyIsVietnamese: Bool?
     private var streamingActive = false
@@ -165,6 +221,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     ) {
         self.driverFactory = driverFactory
         self.driver = driverFactory()
+        self.managesLiveAudioSession = observeSystemNotifications
         super.init()
         self.driver.delegate = self
 
@@ -194,6 +251,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
 
     /// Called by `AudioSessionManager.onMediaServicesReset` to recover any in-flight answer seamlessly.
     func handleMediaServicesReset() {
+        deliveryEpoch &+= 1
         let headToReplay = queuedItems.first(where: { !$0.isStatusCue })
         cancelAllWatchdogs()
         activeUtterances.removeAll()
@@ -202,6 +260,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         statusCueUtterances.removeAll()
         queuedItems.removeAll()
         startedUtterances.removeAll()
+        pendingCoalescedStatusCue = nil
         rebuildSynthesizer(reason: "mediaServicesWereReset")
 
         if let head = headToReplay {
@@ -271,7 +330,11 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         return words.count < 2
     }
 
-    private func voice(vietnamese: Bool) -> AVSpeechSynthesisVoice? {
+    private func voice(vietnamese: Bool, forceDefaultBuiltIn: Bool = false) -> AVSpeechSynthesisVoice? {
+        if forceDefaultBuiltIn {
+            // Built-in default voice bypasses hung Linh Enhanced/Premium packages in `speechd` (§3D).
+            return AVSpeechSynthesisVoice(language: vietnamese ? "vi-VN" : "en-US")
+        }
         let settings = SettingsManager.shared.settings
         if vietnamese {
             if let id = settings.selectedVietnameseVoiceIdentifier,
@@ -368,27 +431,147 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         if pendingUtterances == 0 {
             isSpeaking = false
             onSpeechEnded?()
+            notifyIdleAudioRevertIfNeeded()
         }
     }
 
-    // MARK: - Low-Priority Status Cue Lane (NEVER kills an active answer!)
+    // MARK: - Live Diagnostic Self-Test (ConnectionHealthCheckService)
 
-    /// Speaks a short real-time pipeline status cue ("Đang chụp ảnh từ kính", "Đã gửi ảnh xong, Agent đang phân tích", …).
-    /// Guaranteed NEVER to interrupt an active or starting answer.
-    @discardableResult
-    func speakStatusCue(_ text: String, replacePreviousCue: Bool = true) -> Bool {
-        // Hard priority gate: status cues NEVER step on an active answer!
-        guard !isAnswerLaneActive else {
-            AppLog.debug(.tts, "Skipped status cue because answer lane is active: \(text)")
-            return false
+    /// Speaks a short diagnostic report directly through the Answer-Silent Watchdog (`1.8s` + `3.6s` fallback)
+    /// and resolves as soon as audio genuinely starts or times out.
+    func speakSelfTestAndAwaitStart(
+        text: String,
+        languageCode: String = "vi-VN",
+        timeout: TimeInterval = 4.2
+    ) async -> SpeechSelfTestOutcome {
+        let cleaned = Self.cleanSpokenAudio(text)
+        let volume = outputVolumeProvider()
+        guard !cleaned.isEmpty else {
+            return SpeechSelfTestOutcome(
+                didStartAudio: false,
+                rebuildAttempts: 0,
+                usedDefaultVoiceFallback: false,
+                outputVolume: volume
+            )
         }
+
+        stop()
+        let token = UUID()
+        let vietnamese = languageCode.lowercased().hasPrefix("vi")
+        let settings = SettingsManager.shared.settings
+        let rate = min(max(settings.clampedSpeechRate, 0.45), 0.56)
+
+        return await withCheckedContinuation { continuation in
+            activeSelfTestWaiters[token] = continuation
+            let spec = ReplaySpec(
+                text: cleaned,
+                vietnamese: vietnamese,
+                rate: rate,
+                preDelay: Self.bluetoothLeadIn,
+                postDelay: 0.1,
+                isPiece: false,
+                isStatusCue: false,
+                forceDefaultVoice: false,
+                selfTestToken: token
+            )
+            enqueueSpec(spec, retryCount: 0)
+
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
+                guard let self else { return }
+                self.resolveSelfTest(
+                    token: token,
+                    didStart: false,
+                    rebuildAttempts: self.maxRecoveryRetries,
+                    usedDefaultVoice: self.didFallbackToDefaultVoice
+                )
+            }
+        }
+    }
+
+    private func resolveSelfTest(
+        token: UUID,
+        didStart: Bool,
+        rebuildAttempts: Int,
+        usedDefaultVoice: Bool
+    ) {
+        guard let continuation = activeSelfTestWaiters.removeValue(forKey: token) else { return }
+        continuation.resume(returning: SpeechSelfTestOutcome(
+            didStartAudio: didStart,
+            rebuildAttempts: rebuildAttempts,
+            usedDefaultVoiceFallback: usedDefaultVoice,
+            outputVolume: outputVolumeProvider()
+        ))
+    }
+
+    // MARK: - Dual-Lane `coalesceLatest` Status Cue Lane (§3E — NEVER kills an active answer!)
+
+    /// Speaks a short real-time pipeline status cue ("Đang tải ảnh lên 25% -> 50% -> 75% -> Xong").
+    /// - Guaranteed NEVER to call `stop()` on an active answer utterance!
+    /// - When `coalesceKey` is set and another status cue is currently speaking, newer milestones replace
+    ///   the single queued cue (`coalesceLatest`) so backlog never stacks up.
+    /// - When `isAnswerLaneActive` is true and `deferUntilSegmentPause` is true, high-priority alerts
+    ///   (`reconnecting`, `completed`) queue cleanly for injection at the next segment/step pause.
+    @discardableResult
+    func speakStatusCue(
+        _ text: String,
+        coalesceKey: String? = nil,
+        replacePreviousCue: Bool = true,
+        deferUntilSegmentPause: Bool = false
+    ) -> Bool {
         let cleaned = Self.cleanSpokenAudio(text)
         guard !cleaned.isEmpty else { return false }
 
-        if replacePreviousCue && !statusCueUtterances.isEmpty {
+        // Hard priority gate: status cues NEVER call stop() on an active answer!
+        if isAnswerLaneActive {
+            if deferUntilSegmentPause {
+                enqueueDeferredStatusCue(cleaned, coalesceKey: coalesceKey)
+            } else {
+                AppLog.debug(.tts, "Skipped status cue because answer lane is active: \(cleaned)")
+            }
+            return false
+        }
+
+        // Dual-Lane `coalesceLatest`: if a status cue is actively speaking and `coalesceKey != nil`,
+        // coalesce newer milestones into the single pending slot so only the latest milestone plays next.
+        if coalesceKey != nil && !statusCueUtterances.isEmpty {
+            let currentlySpeaking = !startedUtterances.isEmpty
+            if currentlySpeaking {
+                pendingCoalescedStatusCue = CoalescedStatusCue(text: cleaned, coalesceKey: coalesceKey)
+                AppLog.debug(.tts, "Coalesced status cue (key=\(coalesceKey ?? "nil")): \(cleaned)")
+                return true
+            }
+            // Previous cue hasn't even started speaking yet — replace cleanly right away.
+            stopStatusCuesOnly()
+        } else if replacePreviousCue && !statusCueUtterances.isEmpty {
             stopStatusCuesOnly()
         }
 
+        enqueueStatusCueText(cleaned)
+        return true
+    }
+
+    /// Consumes the next deferred high-priority network/pipeline alert queued during active reading
+    /// so `ReadingEngine` can speak it cleanly at a segment/step boundary without interrupting any sentence.
+    func consumeNextDeferredStatusCue() -> String? {
+        guard !deferredStatusCues.isEmpty else { return nil }
+        return deferredStatusCues.removeFirst().text
+    }
+
+    private func enqueueDeferredStatusCue(_ text: String, coalesceKey: String?) {
+        let cue = CoalescedStatusCue(text: text, coalesceKey: coalesceKey)
+        if let key = coalesceKey, let idx = deferredStatusCues.firstIndex(where: { $0.coalesceKey == key }) {
+            deferredStatusCues[idx] = cue
+        } else {
+            deferredStatusCues.append(cue)
+            if deferredStatusCues.count > 2 {
+                deferredStatusCues.removeFirst(deferredStatusCues.count - 2)
+            }
+        }
+        AppLog.debug(.tts, "Deferred status cue until next segment pause (key=\(coalesceKey ?? "nil")): \(text)")
+    }
+
+    private func enqueueStatusCueText(_ cleaned: String) {
         let vietnamese = Self.containsVietnamese(cleaned) || SolverIntent.speaksVietnamese
         let settings = SettingsManager.shared.settings
         let rate = min(max(settings.clampedSpeechRate + 0.03, 0.48), 0.56)
@@ -400,21 +583,24 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
             preDelay: preDelay,
             postDelay: 0.12,
             isPiece: false,
-            isStatusCue: true
+            isStatusCue: true,
+            forceDefaultVoice: false,
+            selfTestToken: nil
         )
         enqueueSpec(spec, retryCount: 0)
-        return true
     }
 
     /// Stops only low-priority status cues (used when a newer status cue replaces an older one,
     /// or right before an answer begins). Never touches answer utterances.
     func stopStatusCuesOnly() {
         guard !statusCueUtterances.isEmpty, !isAnswerLaneActive else { return }
+        deliveryEpoch &+= 1
         cancelAllWatchdogs()
         activeUtterances.removeAll()
         statusCueUtterances.removeAll()
         queuedItems.removeAll()
         startedUtterances.removeAll()
+        pendingCoalescedStatusCue = nil
         _ = driver.stopSpeaking(at: .immediate)
         isSpeaking = false
         isPaused = false
@@ -425,6 +611,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     func enqueueAnswerLeadIn(_ text: String, languageCode: String) {
         let cleaned = Self.cleanSpokenAudio(text)
         guard !cleaned.isEmpty else { return }
+        pendingCoalescedStatusCue = nil
         let vietnamese = languageCode.lowercased().hasPrefix("vi")
         let settings = SettingsManager.shared.settings
         let rate = min(max(settings.clampedSpeechRate + 0.03, 0.48), 0.56)
@@ -436,7 +623,9 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
             preDelay: preDelay,
             postDelay: 0.18,
             isPiece: false,
-            isStatusCue: false
+            isStatusCue: false,
+            forceDefaultVoice: false,
+            selfTestToken: nil
         )
         enqueueSpec(spec, retryCount: 0)
     }
@@ -449,6 +638,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
             onUtteranceFinished?()
             return
         }
+        pendingCoalescedStatusCue = nil
         // Preempt any lingering status cue seamlessly when the real answer starts.
         if !statusCueUtterances.isEmpty && !isAnswerLaneActive {
             stopStatusCuesOnly()
@@ -462,14 +652,17 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
             preDelay: max(0, scheduled.preDelay),
             postDelay: max(0, scheduled.postDelay),
             isPiece: true,
-            isStatusCue: false
+            isStatusCue: false,
+            forceDefaultVoice: false,
+            selfTestToken: nil
         )
         enqueueSpec(spec, retryCount: 0)
     }
 
-    // MARK: - Internal enqueue & watchdog recovery
+    // MARK: - Internal enqueue & Answer-Silent Watchdog recovery
 
     private func enqueueAnswerText(_ text: String) {
+        pendingCoalescedStatusCue = nil
         let vietnamese: Bool
         if let locked = replyIsVietnamese {
             vietnamese = locked
@@ -496,15 +689,31 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
                 preDelay: activeUtterances.isEmpty ? Self.bluetoothLeadIn : 0,
                 postDelay: max(0, piece.delayAfter),
                 isPiece: false,
-                isStatusCue: false
+                isStatusCue: false,
+                forceDefaultVoice: false,
+                selfTestToken: nil
             )
             enqueueSpec(spec, retryCount: 0)
         }
     }
 
     private func enqueueSpec(_ spec: ReplaySpec, retryCount: Int) {
+        if managesLiveAudioSession {
+            AudioSessionManager.shared.cancelPendingIdleRevert()
+        }
+
+        // Check real outputVolume < 5% on answer lane so the wearer is warned if glasses volume slid to 0%.
+        if !spec.isStatusCue {
+            let volume = outputVolumeProvider()
+            if volume < 0.05 && lowVolumeWarnedEpoch != deliveryEpoch {
+                lowVolumeWarnedEpoch = deliveryEpoch
+                AppLog.warning(.tts, "Output volume critically low (\(Int((volume * 100).rounded()))%) — firing onLowVolumeWarning")
+                onLowVolumeWarning?(volume)
+            }
+        }
+
         let utterance = AVSpeechUtterance(string: spec.text)
-        utterance.voice = voice(vietnamese: spec.vietnamese)
+        utterance.voice = voice(vietnamese: spec.vietnamese, forceDefaultBuiltIn: spec.forceDefaultVoice)
         utterance.rate = spec.rate
         utterance.pitchMultiplier = 1.0
         utterance.volume = 1.0
@@ -512,6 +721,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         utterance.postUtteranceDelay = spec.postDelay
 
         let id = ObjectIdentifier(utterance)
+        let epoch = deliveryEpoch
         let wasIdle = !isSpeaking
         let shouldArmWatchdog = queuedItems.isEmpty
 
@@ -526,6 +736,7 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
 
         let item = TrackedItem(
             id: id,
+            epoch: epoch,
             isPiece: spec.isPiece,
             isStatusCue: spec.isStatusCue,
             preDelay: spec.preDelay,
@@ -549,11 +760,13 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     private func armStartWatchdog(for item: TrackedItem) {
         let waitSeconds = max(0.05, startWatchdogSeconds) + max(0, item.preDelay)
         let id = item.id
+        let expectedEpoch = item.epoch
         let task = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
+            guard expectedEpoch == self.deliveryEpoch else { return }
             guard self.activeUtterances.contains(id), !self.startedUtterances.contains(id) else { return }
-            await self.recoverStalledUtterance(id)
+            await self.recoverStalledUtterance(id, expectedEpoch: expectedEpoch)
         }
         startWatchdogs[id] = task
     }
@@ -573,10 +786,14 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         armStartWatchdog(for: head)
     }
 
-    /// Self-healing recovery when `didStart` never fires (iOS AudioQueue `-66680` / wedged `speechd`):
-    /// rebuilds `AVSpeechSynthesizer`, re-verifies the audio route, and replays the exact stalled item.
-    private func recoverStalledUtterance(_ id: ObjectIdentifier) async {
+    /// Answer-Silent Watchdog recovery (v4.0 §3D & A-05):
+    /// - Guarded by `deliveryEpoch` across EVERY `await` so stopped/new turns are never polluted.
+    /// - Attempt 1 (+1.8s): rebuild synthesizer + re-verify live `AVAudioSession` + replay.
+    /// - Attempt 2 (+3.6s): rebuild synthesizer + force built-in default `vi-VN`/`en-US` voice
+    ///   (escapes hung `Linh Enhanced` in `speechd`).
+    private func recoverStalledUtterance(_ id: ObjectIdentifier, expectedEpoch: UInt64) async {
         cancelWatchdog(for: id)
+        guard expectedEpoch == deliveryEpoch else { return }
         guard let stalledIndex = queuedItems.firstIndex(where: { $0.id == id }) else { return }
         let stalled = queuedItems[stalledIndex]
 
@@ -584,10 +801,14 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         if stalled.isStatusCue {
             AppLog.warning(.tts, "Status cue didStart timed out — dropping ephemeral cue")
             removeTracking(for: id)
-            if activeUtterances.isEmpty && !streamingActive {
+            if let nextCoalesced = pendingCoalescedStatusCue, activeUtterances.isEmpty && !isAnswerLaneActive {
+                pendingCoalescedStatusCue = nil
+                enqueueStatusCueText(nextCoalesced.text)
+            } else if activeUtterances.isEmpty && !streamingActive {
                 isSpeaking = false
                 isPaused = false
                 onSpeechEnded?()
+                notifyIdleAudioRevertIfNeeded()
             } else {
                 armNextHeadWatchdog()
             }
@@ -596,9 +817,13 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
 
         if stalled.retryCount < maxRecoveryRetries {
             let nextAttempt = stalled.retryCount + 1
-            AppLog.error(.tts, "AVSpeechSynthesizer didStart watchdog fired — rebuilding synthesizer & retrying (\(nextAttempt)/\(maxRecoveryRetries))")
+            let shouldUseDefaultVoiceFallback = nextAttempt >= 2
+            let reason = shouldUseDefaultVoiceFallback
+                ? "answer_silent_watchdog_default_voice_fallback_\(nextAttempt)"
+                : "answer_silent_watchdog_attempt_\(nextAttempt)"
 
-            // Snapshot any queued items behind this one so they are preserved on the fresh synthesizer.
+            AppLog.error(.tts, "Answer-Silent Watchdog fired — rebuilding synthesizer & retrying (\(nextAttempt)/\(maxRecoveryRetries), defaultVoiceFallback=\(shouldUseDefaultVoiceFallback))")
+
             let remainingSpecs = queuedItems.dropFirst(stalledIndex + 1).map(\.replaySpec)
             cancelAllWatchdogs()
             activeUtterances.removeAll()
@@ -608,18 +833,41 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
             queuedItems.removeAll()
             startedUtterances.removeAll()
 
-            rebuildSynthesizer(reason: "didStart_watchdog_attempt_\(nextAttempt)")
+            rebuildSynthesizer(reason: reason)
 
             if let recoverRoute = onNeedAudioRouteRecovery {
                 let verification = await recoverRoute()
+                // A-05: Abort immediately if stop() or a new turn incremented deliveryEpoch during await!
+                guard expectedEpoch == deliveryEpoch else {
+                    AppLog.debug(.tts, "Aborted stalled utterance replay — deliveryEpoch changed during route recovery")
+                    return
+                }
                 if verification.wasBlockedInBackground {
                     lastDeliveryResult = .failedAudioBlocked(errorCode: verification.activationErrorCode)
                 }
+            } else if managesLiveAudioSession {
+                let liveStatus = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                    preferGlasses: SettingsManager.shared.settings.preferGlassesMic,
+                    isMicActive: VoiceCommandService.shared.isListening
+                )
+                guard expectedEpoch == deliveryEpoch else { return }
+                if liveStatus.activationErrorCode == AVAudioSession.ErrorCode.cannotStartPlaying.rawValue {
+                    lastDeliveryResult = .failedAudioBlocked(errorCode: liveStatus.activationErrorCode)
+                }
             }
 
-            enqueueReplay(stalled.replaySpec, retryCount: nextAttempt)
+            guard expectedEpoch == deliveryEpoch else { return }
+
+            let replaySpec = shouldUseDefaultVoiceFallback
+                ? stalled.replaySpec.withDefaultVoiceFallback()
+                : stalled.replaySpec
+            if shouldUseDefaultVoiceFallback {
+                didFallbackToDefaultVoice = true
+            }
+            enqueueReplay(replaySpec, retryCount: nextAttempt)
             for tail in remainingSpecs {
-                enqueueSpec(tail, retryCount: 0)
+                let tailSpec = shouldUseDefaultVoiceFallback ? tail.withDefaultVoiceFallback() : tail
+                enqueueSpec(tailSpec, retryCount: 0)
             }
             return
         }
@@ -627,12 +875,21 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         AppLog.error(.tts, "Utterance still stalled after \(maxRecoveryRetries) synthesizer rebuilds — advancing queue")
         lastDeliveryResult = .failedStalledAfterRetries
         let wasPiece = stalled.isPiece
+        if let token = stalled.replaySpec.selfTestToken {
+            resolveSelfTest(
+                token: token,
+                didStart: false,
+                rebuildAttempts: stalled.retryCount,
+                usedDefaultVoice: didFallbackToDefaultVoice
+            )
+        }
         removeTracking(for: id)
         rebuildSynthesizer(reason: "exhausted_stall_retries")
         if activeUtterances.isEmpty && !streamingActive {
             isSpeaking = false
             isPaused = false
             onSpeechEnded?()
+            notifyIdleAudioRevertIfNeeded()
         } else {
             armNextHeadWatchdog()
         }
@@ -651,10 +908,16 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         statusCueUtterances.remove(id)
     }
 
+    private func notifyIdleAudioRevertIfNeeded() {
+        guard managesLiveAudioSession else { return }
+        AudioSessionManager.shared.scheduleRevertToIdleA2DP(after: 0.4)
+    }
+
     // MARK: - Playback control
 
     func stop() {
         let wasSpeaking = isSpeaking || !activeUtterances.isEmpty
+        deliveryEpoch &+= 1
         cancelAllWatchdogs()
         activeUtterances.removeAll()
         answerUtterances.removeAll()
@@ -662,12 +925,30 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
         statusCueUtterances.removeAll()
         queuedItems.removeAll()
         startedUtterances.removeAll()
+        pendingCoalescedStatusCue = nil
+        deferredStatusCues.removeAll()
+        didFallbackToDefaultVoice = false
+
+        let waiters = activeSelfTestWaiters
+        activeSelfTestWaiters.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(returning: SpeechSelfTestOutcome(
+                didStartAudio: false,
+                rebuildAttempts: 0,
+                usedDefaultVoiceFallback: false,
+                outputVolume: outputVolumeProvider()
+            ))
+        }
+
         replyIsVietnamese = nil
         streamingActive = false
         _ = driver.stopSpeaking(at: .immediate)
         isSpeaking = false
         isPaused = false
-        if wasSpeaking { onSpeechEnded?() }
+        if wasSpeaking {
+            onSpeechEnded?()
+            notifyIdleAudioRevertIfNeeded()
+        }
     }
 
     func pause() {
@@ -679,11 +960,23 @@ final class TTSService: NSObject, ObservableObject, SpeechSynthesizing {
     }
 
     func continueSpeaking() {
-        guard isPaused else { return }
+        _ = continueSpeakingReturningSuccess()
+    }
+
+    /// Attempts `AVSpeechSynthesizer.continueSpeaking()` and reports whether the driver accepted it
+    /// (used by `ReadingEngine`'s True Bookmark Resume 600ms watchdog).
+    @discardableResult
+    func continueSpeakingReturningSuccess() -> Bool {
+        guard isPaused else { return false }
+        if managesLiveAudioSession {
+            AudioSessionManager.shared.cancelPendingIdleRevert()
+        }
         if driver.continueSpeaking() {
             isPaused = false
             onPauseChanged?(false)
+            return true
         }
+        return false
     }
 }
 
@@ -698,6 +991,14 @@ extension TTSService: AVSpeechSynthesizerDelegate {
             self.startedUtterances.insert(id)
 
             let item = self.queuedItems.first(where: { $0.id == id })
+            if let token = item?.replaySpec.selfTestToken {
+                self.resolveSelfTest(
+                    token: token,
+                    didStart: true,
+                    rebuildAttempts: item?.retryCount ?? 0,
+                    usedDefaultVoice: item?.replaySpec.forceDefaultVoice ?? false
+                )
+            }
             if item?.isStatusCue != true {
                 MetricsCollector.shared.markFirstAudio()
                 let retries = item?.retryCount ?? 0
@@ -745,14 +1046,24 @@ extension TTSService: AVSpeechSynthesizerDelegate {
         Task { @MainActor in
             guard self.activeUtterances.contains(id) else { return }
             let wasPiece = self.pieceUtterances.contains(id)
+            let wasStatusCue = self.statusCueUtterances.contains(id)
             self.removeTracking(for: id)
             if wasPiece {
                 self.onUtteranceFinished?()
+            }
+            // Dual-Lane coalesceLatest: when a status cue finishes and a newer coalesced cue is pending,
+            // speak ONLY that latest cue next (zero stale milestone backlog).
+            if wasStatusCue && self.activeUtterances.isEmpty && !self.isAnswerLaneActive,
+               let nextCue = self.pendingCoalescedStatusCue {
+                self.pendingCoalescedStatusCue = nil
+                self.enqueueStatusCueText(nextCue.text)
+                return
             }
             if self.activeUtterances.isEmpty && !self.streamingActive {
                 self.isSpeaking = false
                 self.isPaused = false
                 self.onSpeechEnded?()
+                self.notifyIdleAudioRevertIfNeeded()
             } else {
                 self.armNextHeadWatchdog()
             }
@@ -769,6 +1080,7 @@ extension TTSService: AVSpeechSynthesizerDelegate {
                 self.isSpeaking = false
                 self.isPaused = false
                 self.onSpeechEnded?()
+                self.notifyIdleAudioRevertIfNeeded()
             } else {
                 self.armNextHeadWatchdog()
             }

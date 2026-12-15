@@ -1,21 +1,20 @@
 // OpenVision - MemoriesView.swift
-// AI memories management (key-value pairs)
+// AI memories management (Vietnamese localization, `.sheet(item:)` fix, whitespace-trimmed key validation).
 
 import SwiftUI
 
-struct MemoriesView: View {
-    // MARK: - Environment
+private struct MemoryEditorTarget: Identifiable, Equatable {
+    let id = UUID()
+    let existingKey: String?
+    let existingValue: String
+}
 
+struct MemoriesView: View {
     @EnvironmentObject var settingsManager: SettingsManager
 
-    // MARK: - State
-
-    @State private var selectedMemory: (key: String, value: String)?
-    @State private var showingEditor: Bool = false
+    @State private var editorTarget: MemoryEditorTarget?
     @State private var showingDeleteConfirmation: Bool = false
     @State private var memoryToDelete: String?
-
-    // MARK: - Body
 
     var body: some View {
         List {
@@ -26,10 +25,10 @@ struct MemoriesView: View {
                             .font(.largeTitle)
                             .foregroundColor(.secondary)
 
-                        Text("No memories yet")
+                        Text("Chưa có ghi nhớ nào")
                             .font(.headline)
 
-                        Text("Add memories manually to give the AI context about you.")
+                        Text("Thêm ghi nhớ để trợ lý AI luôn nhớ ngữ cảnh cá nhân, khối lớp hoặc môn học của bạn.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -41,8 +40,10 @@ struct MemoriesView: View {
                 Section {
                     ForEach(sortedMemoryKeys, id: \.self) { key in
                         Button {
-                            selectedMemory = (key: key, value: settingsManager.settings.memories[key] ?? "")
-                            showingEditor = true
+                            editorTarget = MemoryEditorTarget(
+                                existingKey: key,
+                                existingValue: settingsManager.settings.memories[key] ?? ""
+                            )
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(key)
@@ -62,54 +63,53 @@ struct MemoriesView: View {
                                 memoryToDelete = key
                                 showingDeleteConfirmation = true
                             } label: {
-                                Label("Delete", systemImage: "trash")
+                                Label("Xoá", systemImage: "trash")
                             }
                         }
                     }
                 } header: {
-                    Text("Stored Memories")
+                    Text("Ghi nhớ đã lưu")
                 } footer: {
-                    Text("\(settingsManager.settings.memories.count) memories")
+                    Text("\(settingsManager.settings.memories.count) mục ghi nhớ")
                 }
             }
         }
-        .navigationTitle("Memories")
+        .navigationTitle("Ghi nhớ")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    selectedMemory = nil
-                    showingEditor = true
+                    editorTarget = MemoryEditorTarget(existingKey: nil, existingValue: "")
                 } label: {
                     Image(systemName: "plus")
                 }
+                .accessibilityLabel("Thêm ghi nhớ mới")
             }
         }
-        .sheet(isPresented: $showingEditor) {
+        .sheet(item: $editorTarget) { target in
             MemoryEditorView(
-                existingKey: selectedMemory?.key,
-                existingValue: selectedMemory?.value ?? ""
+                existingKey: target.existingKey,
+                existingValue: target.existingValue
             )
         }
         .confirmationDialog(
-            "Delete Memory",
+            "Xoá ghi nhớ",
             isPresented: $showingDeleteConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Delete", role: .destructive) {
+            Button("Xoá", role: .destructive) {
                 if let key = memoryToDelete {
                     settingsManager.deleteMemory(key: key)
+                    settingsManager.saveNow()
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Huỷ", role: .cancel) {}
         } message: {
             if let key = memoryToDelete {
-                Text("Are you sure you want to delete '\(key)'?")
+                Text("Bạn có chắc muốn xoá mục '\(key)' không?")
             }
         }
     }
-
-    // MARK: - Computed Properties
 
     private var sortedMemoryKeys: [String] {
         settingsManager.settings.memories.keys.sorted()
@@ -119,17 +119,11 @@ struct MemoriesView: View {
 // MARK: - Memory Editor View
 
 struct MemoryEditorView: View {
-    // MARK: - Environment
-
     @EnvironmentObject var settingsManager: SettingsManager
     @Environment(\.dismiss) private var dismiss
 
-    // MARK: - Properties
-
     let existingKey: String?
     let existingValue: String
-
-    // MARK: - State
 
     @State private var key: String = ""
     @State private var value: String = ""
@@ -137,34 +131,37 @@ struct MemoryEditorView: View {
 
     var isNewMemory: Bool { existingKey == nil }
 
-    // MARK: - Body
+    private var canSave: Bool {
+        !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Key")
+                        Text("Mã khoá")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        TextField("user_name", text: $key)
+                        TextField("vi_du_lop_12", text: $key)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .disabled(!isNewMemory)
                     }
                 } header: {
-                    Text("Identifier")
+                    Text("Tên mục")
                 } footer: {
-                    Text("A short identifier (e.g., 'user_name', 'favorite_color')")
+                    Text("Tên ngắn gọn không dấu (ví dụ: 'khoi_lop', 'mon_hoc', 'ten_nguoi_dung')")
                 }
 
                 Section {
                     TextEditor(text: $value)
                         .frame(minHeight: 100)
                 } header: {
-                    Text("Value")
+                    Text("Nội dung")
                 } footer: {
-                    Text("The information to remember")
+                    Text("Thông tin muốn AI luôn ghi nhớ trong mọi lượt giải")
                 }
 
                 if !isNewMemory {
@@ -174,26 +171,26 @@ struct MemoryEditorView: View {
                         } label: {
                             HStack {
                                 Spacer()
-                                Label("Delete Memory", systemImage: "trash")
+                                Label("Xoá ghi nhớ", systemImage: "trash")
                                 Spacer()
                             }
                         }
                     }
                 }
             }
-            .navigationTitle(isNewMemory ? "New Memory" : "Edit Memory")
+            .navigationTitle(isNewMemory ? "Thêm ghi nhớ" : "Sửa ghi nhớ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    Button("Lưu") {
                         saveMemory()
                         dismiss()
                     }
-                    .disabled(key.isEmpty || value.isEmpty)
+                    .disabled(!canSave)
                 }
 
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    Button("Huỷ") {
                         dismiss()
                     }
                 }
@@ -203,31 +200,30 @@ struct MemoryEditorView: View {
                 value = existingValue
             }
             .confirmationDialog(
-                "Delete Memory",
+                "Xoá ghi nhớ",
                 isPresented: $showingDeleteConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Delete", role: .destructive) {
+                Button("Xoá", role: .destructive) {
                     if let existingKey {
                         settingsManager.deleteMemory(key: existingKey)
+                        settingsManager.saveNow()
                     }
                     dismiss()
                 }
-                Button("Cancel", role: .cancel) {}
+                Button("Huỷ", role: .cancel) {}
             } message: {
-                Text("Are you sure you want to delete this memory?")
+                Text("Bạn có chắc muốn xoá ghi nhớ này không?")
             }
         }
     }
 
-    // MARK: - Methods
-
     private func saveMemory() {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty, !trimmedValue.isEmpty else { return }
 
         if let existingKey, existingKey != trimmedKey {
-            // Key was renamed
             settingsManager.renameMemory(oldKey: existingKey, newKey: trimmedKey)
         }
 

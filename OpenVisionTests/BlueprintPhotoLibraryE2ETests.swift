@@ -1,6 +1,6 @@
 // OpenVision - BlueprintPhotoLibraryE2ETests.swift
-// Real PhotoKit tests (PLAN.md B6 / T7.6 / N1):
-// - A glasses photo landing in a Meta / Ray-Ban album IS found and prepared upright for upload.
+// Real PhotoKit tests (PLAN.md B6 / T7.6 / N1 + v4.0 Zero-Quality-Loss):
+// - A glasses photo landing in a Meta / Ray-Ban album IS found and preserved at full 4032px native resolution.
 // - A private iPhone photo outside any Meta/Ray-Ban album is NEVER leaked to Gemini.
 // - Old photos (> 120s) are rejected; repeated lookups hit cache fast.
 
@@ -36,7 +36,7 @@ final class BlueprintPhotoLibraryE2ETests: XCTestCase {
         let found = await RecentPhotoScanner.shared.fetchMostRecentPhoto(withinSeconds: SolverIntent.recentPhotoWindow)
         let data = try XCTUnwrap(found, "the scanner must find a photo in the Meta View album")
         let info = try XCTUnwrap(PhotoPayload.imageInfo(data))
-        XCTAssertEqual(max(info.width, info.height), PhotoPayload.uploadMaxDimension)
+        XCTAssertEqual(max(info.width, info.height), 4032, "v4.0 Zero-Quality-Loss preserves native 4032px resolution")
         XCTAssertEqual(info.orientation, 1)
     }
 

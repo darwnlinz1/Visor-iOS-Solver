@@ -156,7 +156,8 @@ final class StabilityEnduranceTests: XCTestCase {
         let firstUser = try XCTUnwrap(reloaded.currentConversation?.messages.first)
         XCTAssertNotNil(firstUser.photoFilename)
         XCTAssertNil(firstUser.photoData, "photo bytes should not live inline in JSON")
-        XCTAssertNotNil(reloaded.photoData(for: firstUser))
+        let loadedPhoto = await reloaded.loadPhotoData(for: firstUser)
+        XCTAssertNotNil(loadedPhoto)
     }
 
     func testCorruptConversationsFileIsBackedUpToBakInsteadOfSilentlyWiped() throws {

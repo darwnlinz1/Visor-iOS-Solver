@@ -1,6 +1,6 @@
 // OpenVision - WorkflowModeSettingsView.swift
-// Connection stability, live spoken/visual progress announcements, Button-First A2DP mode,
-// Glasses-Only delivery protection, Background KeepAlive, and Study/General operating modes.
+// v4.0 Connection stability, Zero-Quality-Loss binary upload note, Continuous Spoken Pipeline Telemetry,
+// Button-First A2DP mode, Glasses-Only delivery protection, Background KeepAlive, and Mode-Aware controls.
 
 import SwiftUI
 
@@ -23,14 +23,14 @@ struct WorkflowModeSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - Connection & Audio Delivery Ultra-Stability (v3.0)
+    // MARK: - Connection & Audio Delivery Ultra-Stability (v4.0)
 
     private var connectionStabilitySection: some View {
         Section {
             Toggle(isOn: $settingsManager.settings.buttonFirstA2DPMode) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Chế độ Nút kính A2DP (ổn định nhất)")
-                    Text("Tắt mic HFP chạy ngầm khi ở chế độ Giải bài: ảnh truyền nhanh hơn, loa kính stereo rõ hơn, tránh xung đột Bluetooth")
+                    Text("Tắt mic HFP chạy ngầm khi rảnh ở chế độ Giải bài: ảnh truyền nhanh hơn, loa kính stereo rõ hơn, 0% bóp tiếng Spotify/nhạc")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -39,7 +39,7 @@ struct WorkflowModeSettingsView: View {
             Toggle(isOn: $settingsManager.settings.keepSessionAliveInBackground) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Giữ kết nối âm thanh khi khoá máy")
-                    Text("Chống iOS ngắt nền sau 30 giây và chống lỗi 561015905 khiến loa kính câm tiếng khi để iPhone trong túi")
+                    Text("Cấp BackgroundExecutionLease không bóp tiếng nhạc, tự nhả sau 3 phút gập kính và chống lỗi 561015905 trong túi")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -48,7 +48,7 @@ struct WorkflowModeSettingsView: View {
             Toggle(isOn: $settingsManager.settings.glassesOnlyPlayback) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Chỉ phát qua loa kính (khi kính đang nối)")
-                    Text("Nếu loa kính tạm rớt, app thử nối lại rồi giữ đáp án chờ phát bù — không rò tiếng ra loa iPhone")
+                    Text("Nếu loa kính tạm rớt, app giữ đáp án và tự đọc bù ngay khi Bluetooth kính kết nối lại — không rò ra loa iPhone")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -56,26 +56,29 @@ struct WorkflowModeSettingsView: View {
 
             Toggle(isOn: $settingsManager.settings.perPhotoCleanContext) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Gửi gọn 1 ảnh/lượt (tăng tốc 4×)")
-                    Text("Không gửi kèm lại ảnh của các câu cũ khi chụp câu mới — tiết kiệm mạng 4G và hạn mức API")
+                    Text("Gửi gọn ngữ cảnh 1 bộ ảnh/lượt")
+                    Text("Không lặp lại ảnh của câu cũ khi chụp câu mới — tiết kiệm mạng 4G và hạn mức API")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
             }
 
-            Picker("Chất lượng nén gửi AI", selection: $settingsManager.settings.photoUploadProfile) {
-                ForEach(PhotoUploadProfile.allCases) { profile in
-                    Text(profile.displayName).tag(profile.rawValue)
+            Toggle(isOn: $settingsManager.settings.allowLosslessMarginCrop) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cắt viền nền không suy hao (tuỳ chọn)")
+                    Text("Mặc định Tắt: giữ 100% ảnh gốc bit-for-bit, truyền nhị phân nối tiếp 256 KiB/mảnh qua Resumable Files API")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
         } header: {
-            Text("Độ ổn định kết nối & Loa kính")
+            Text("Độ ổn định kết nối & Ảnh 0% Suy Hao")
         } footer: {
-            Text("Cấu hình mặc định đã tối ưu cho 60+ câu liên tục: chụp nhanh ~1–2s, gửi ~250–350 KB, tự khôi phục AVSpeechSynthesizer nếu bị treo.")
+            Text("v4.0 tuyệt đối không nén lossy hay hạ độ phân giải ảnh kính. Rớt sóng giữa chừng tự nối đúng mảnh 256 KiB và tự nối dòng SSE bằng last_event_id.")
         }
     }
 
-    // MARK: - Live Pipeline Status Announcements
+    // MARK: - Live Pipeline Status Announcements (§3E)
 
     private var statusAnnouncementsSection: some View {
         Section {
@@ -91,7 +94,7 @@ struct WorkflowModeSettingsView: View {
             if settingsManager.settings.resolvedStatusCueMode == .full {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Nhắc khi Agent đang giải lâu")
+                        Text("Nhắc khi AI đang giải lâu")
                         Spacer()
                         Text(settingsManager.settings.thinkingHeartbeatSeconds <= 0
                              ? "Tắt"
@@ -107,15 +110,15 @@ struct WorkflowModeSettingsView: View {
             Toggle(isOn: $settingsManager.settings.pauseWakeWordDuringMusic) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Nhả mic kính khi đang nghe nhạc")
-                    Text("Giữ nhạc A2DP mượt và không phát tiếng bíp HFP")
+                    Text("Giữ nhạc A2DP 100% âm lượng và không phát tiếng bíp HFP")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
             }
         } header: {
-            Text("Thông báo tiến trình trực tiếp")
+            Text("Thông báo quy trình liên tục qua tai nghe")
         } footer: {
-            Text(settingsManager.settings.resolvedStatusCueMode.subtitle + " Mọi thông báo chạy trên làn ưu tiên thấp nên không bao giờ cắt ngang đáp án.")
+            Text(settingsManager.settings.resolvedStatusCueMode.subtitle + " Cơ chế Dual-Lane coalesceLatest không bao giờ cắt ngang đáp án đang đọc.")
         }
     }
 
@@ -189,11 +192,14 @@ struct WorkflowModeSettingsView: View {
 
     private var activeButtonSummarySection: some View {
         Section {
-            row("Nhấn 1 lần", GlassesWorkflowPolicy.action(for: .shortPress, settings: settingsManager.settings).displayName)
-            row("Nhấn 2 lần", GlassesWorkflowPolicy.action(for: .doublePress, settings: settingsManager.settings).displayName)
-            row("Giữ nút", GlassesWorkflowPolicy.action(for: .hold, settings: settingsManager.settings).displayName)
+            row("Khi rảnh · Nhấn 1 lần", settingsManager.settings.usageMode == .general ? "Chụp ảnh & mở mic" : "Chụp & giải bài")
+            row("Khi rảnh · Nhấn 2 lần", "Đánh thức loa & đọc lại đáp án gần nhất")
+            row("Khi rảnh · Nhấn giữ (~1.2s)", "Kiểm tra kết nối (Kính · Mạng · Loa)")
+            row("Đang đọc · Nhấn 1 lần", "Tạm dừng ↔ Tiếp tục đúng điểm dừng")
+            row("Đang đọc · Nhấn 2 lần", "Đọc lại bước (2 lần liên tiếp: chậm 0.7×)")
+            row("Đang đọc · Nhấn giữ", "Mở 6s mic PTT lệnh offline")
         } header: {
-            Text("Thao tác nút kính hiện tại")
+            Text("Điều khiển gọng kính theo chế độ (v4.0)")
         }
     }
 

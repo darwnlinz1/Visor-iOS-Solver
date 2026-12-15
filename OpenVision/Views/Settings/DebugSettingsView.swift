@@ -1,6 +1,7 @@
 // OpenVision - DebugSettingsView.swift
-// Full diagnostics suite: Log Viewer + Export + SDK logs, Turn Timeline, Raw vs Spoken inspector,
-// plus live v3 stability telemetry (TTS rebuild count, delivery ACK, audio route, DAT pause toggle).
+// Full diagnostics suite (v4.0 — fixes §3 audit findings):
+// - Observes `AudioRouteObserver.shared` and `VoiceCommandService.shared` reactively.
+// - Caches filtered `LogViewerScreen` entries via `.task(id:)` instead of filtering 2000 logs inside `body`.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -12,6 +13,9 @@ struct DebugSettingsView: View {
     @ObservedObject private var glassesManager = GlassesManager.shared
     @ObservedObject private var ttsService = TTSService.shared
     @ObservedObject private var keepAlive = SessionBackgroundKeepAlive.shared
+    @ObservedObject private var audioRoute = AudioRouteObserver.shared
+    @ObservedObject private var voiceService = VoiceCommandService.shared
+    @ObservedObject private var healthCheck = ConnectionHealthCheckService.shared
 
     var body: some View {
         Form {
@@ -19,7 +23,7 @@ struct DebugSettingsView: View {
                 Toggle(isOn: $settingsManager.settings.debugOverlay) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Lớp phủ gỡ lỗi trên Trực tiếp")
-                        Text("Hiện trạng thái agent, voice, loa kính, nhiệt độ và TTS rebuild")
+                        Text("Hiện trạng thái agent, voice, loa kính, TurnEpoch, mạng và TTS rebuild")
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }
@@ -59,23 +63,29 @@ struct DebugSettingsView: View {
                 }
             }
 
-            Section("Sức khoẻ hệ thống tức thời (v3.0)") {
-                row("Cổng loa thực tế", AudioSessionManager.shared.outputLabel)
-                row("Giữ kết nối nền", keepAlive.isRunning ? "Đang chạy" : "Tắt")
+            Section("Sức khoẻ hệ thống tức thời (v4.0)") {
+                row("Cổng loa thực tế", audioRoute.outputLabel)
+                row("Âm lượng đầu ra", "\(Int((audioRoute.outputVolume * 100).rounded()))%")
+                row("Giữ kết nối nền", keepAlive.isRunning ? "Đang chạy (\(keepAlive.activeLeases.count) lease)" : "Tắt")
                 row("TTS tự phục hồi (rebuild)", "\(ttsService.synthesizerRebuildCount) lần")
+                row("Fallback giọng mặc định", ttsService.didFallbackToDefaultVoice ? "Có" : "Không")
                 row("Kết quả phát gần nhất", String(describing: ttsService.lastDeliveryResult))
-                row("Nhận dạng giọng nói", VoiceCommandService.shared.isOnDeviceRecognition ? "Trên máy (On-Device)" : "Máy chủ Apple")
+                row("Nhận dạng giọng nói", voiceService.isOnDeviceRecognition ? "Trên máy (On-Device)" : "Máy chủ Apple")
                 row("Số lần bật camera kính", "\(glassesManager.cameraActivationCount) lần (\(String(format: "%.1f", glassesManager.totalCameraActiveSeconds))s)")
                 if let source = glassesManager.lastPhotoSource {
                     row("Nguồn ảnh gần nhất", source)
                 }
-                if let err = AudioSessionManager.shared.lastActivationErrorCode {
+                if let err = audioRoute.lastActivationErrorCode {
                     row("Mã lỗi AVAudioSession", "\(err)")
+                }
+                if let report = healthCheck.lastReport {
+                    row("Health Check gần nhất", "\(report.overallStatus.displayName) · \(report.elapsedMs) ms")
                 }
             }
         }
         .navigationTitle("Gỡ lỗi")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { audioRoute.refresh() }
     }
 
     private func row(_ title: String, _ value: String) -> some View {
@@ -118,13 +128,14 @@ struct LogViewerScreen: View {
     @State private var pauseAutoScroll: Bool = false
     @State private var includeSDKLogs: Bool = false
     @State private var copiedToast: Bool = false
+    @State private var cachedEntries: [LogEntry] = []
 
-    private var visibleEntries: [LogEntry] {
-        logStore.filtered(category: selectedCategory, minLevel: minLevel, query: searchText)
+    private var filterKey: String {
+        let lastID = logStore.entries.last?.id.uuidString ?? "empty"
+        return "\(logStore.entries.count)-\(lastID)-\(selectedCategory?.rawValue ?? "all")-\(minLevel.rawValue)-\(searchText)"
     }
 
     var body: some View {
-        let entries = visibleEntries
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -154,7 +165,7 @@ struct LogViewerScreen: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(entries) { entry in
+                        ForEach(cachedEntries) { entry in
                             Text(entry.formattedLine)
                                 .font(.caption2.monospaced())
                                 .foregroundColor(color(for: entry.level))
@@ -165,7 +176,7 @@ struct LogViewerScreen: View {
                     }
                     .padding(10)
                 }
-                .onChange(of: entries.last?.id) { _, lastID in
+                .onChange(of: cachedEntries.last?.id) { _, lastID in
                     if !pauseAutoScroll, let lastID { proxy.scrollTo(lastID, anchor: .bottom) }
                 }
             }
@@ -209,9 +220,27 @@ struct LogViewerScreen: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
-        .navigationTitle("Log (\(entries.count))")
+        .navigationTitle("Log (\(cachedEntries.count))")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Tìm trong log")
+        .task(id: filterKey) {
+            let entriesSnapshot = logStore.entries
+            let cat = selectedCategory
+            let lvl = minLevel
+            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let filtered: [LogEntry] = await Task.detached(priority: .userInitiated) {
+                entriesSnapshot.filter { entry in
+                    if let cat, entry.category != cat { return false }
+                    if entry.level < lvl { return false }
+                    if !q.isEmpty && !entry.message.lowercased().contains(q) && !entry.category.rawValue.lowercased().contains(q) {
+                        return false
+                    }
+                    return true
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedEntries = filtered
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Xoá", role: .destructive) { logStore.clear() }
@@ -223,10 +252,10 @@ struct LogViewerScreen: View {
         let active = selectedCategory == category
         return Button(title) { selectedCategory = category }
             .font(.caption.weight(active ? .bold : .regular))
-            .foregroundColor(active ? .black : Theme.textPrimary)
+            .foregroundColor(active ? Theme.ctaForeground : Theme.textPrimary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Capsule().fill(active ? Theme.accent : Theme.bgElevated))
+            .background(Capsule().fill(active ? AnyShapeStyle(Theme.buttonGradient) : AnyShapeStyle(Theme.bgElevated)))
     }
 
     private func color(for level: LogLevel) -> Color {
@@ -298,6 +327,9 @@ struct RawReplyInspectorScreen: View {
             Section("Thông tin phản hồi") {
                 HStack { Text("Model"); Spacer(); Text(gemini.lastUsedModel ?? "—").font(.caption.monospaced()) }
                 HStack { Text("Finish reason"); Spacer(); Text(gemini.lastFinishReason ?? "—").font(.caption.monospaced()) }
+                if let intID = gemini.lastInteractionID {
+                    HStack { Text("Interaction ID"); Spacer(); Text(intID).font(.caption2.monospaced()).lineLimit(1) }
+                }
                 if !readingEngine.lastWarnings.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Cảnh báo bộ đọc toán").font(.caption.bold()).foregroundColor(Theme.warning)

@@ -1,9 +1,65 @@
 // OpenVision - VoiceSelectionView.swift
 // Apple voice picker for one language (Vietnamese or English answers).
+// Fixes §3 audit bugs: removes nested Buttons inside List rows, activates audio route via
+// AudioSessionManager, tracks real preview completion via delegate, and stops preview on `.onDisappear`.
 
 import SwiftUI
 import AVFoundation
 import UIKit
+
+@MainActor
+private final class VoicePreviewPlayer: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published private(set) var activeVoiceKey: String?
+
+    private let synthesizer = AVSpeechSynthesizer()
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func preview(sample: String, identifier: String?, languagePrefix: String) {
+        let key = identifier ?? "__auto__"
+        if activeVoiceKey == key {
+            stop()
+            return
+        }
+        stop()
+        activeVoiceKey = key
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await AudioSessionManager.shared.verifyLivePlaybackRoute(
+                preferGlasses: SettingsManager.shared.settings.preferGlassesMic,
+                isMicActive: VoiceCommandService.shared.isListening
+            )
+            guard self.activeVoiceKey == key else { return }
+            let utterance = AVSpeechUtterance(string: sample)
+            utterance.voice = identifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+                ?? TTSService.bestVoice(for: languagePrefix == "vi" ? "vi-VN" : "en-US")
+            utterance.rate = SettingsManager.shared.settings.clampedSpeechRate
+            self.synthesizer.speak(utterance)
+        }
+    }
+
+    func stop() {
+        if synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        activeVoiceKey = nil
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.activeVoiceKey = nil
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.activeVoiceKey = nil
+        }
+    }
+}
 
 struct VoiceSelectionView: View {
     /// "vi" or "en".
@@ -12,15 +68,8 @@ struct VoiceSelectionView: View {
     let sample: String
     @Binding var selection: String?
 
-    // MARK: - State
-
     @State private var voices: [AVSpeechSynthesisVoice] = []
-    @State private var testingVoiceId: String?
-    /// Held for the duration of a preview: a synthesizer created inside a function is released as
-    /// soon as it returns and speaks nothing (why "test voice" used to be silent).
-    @State private var previewSynthesizer = AVSpeechSynthesizer()
-
-    // MARK: - Body
+    @StateObject private var previewPlayer = VoicePreviewPlayer()
 
     var body: some View {
         List {
@@ -64,59 +113,56 @@ struct VoiceSelectionView: View {
         .onAppear {
             voices = TTSService.availableVoices(for: languagePrefix)
         }
+        .onDisappear {
+            previewPlayer.stop()
+        }
     }
 
-    // MARK: - Voice Row
+    // MARK: - Voice Row (Sibling buttons — zero nested Buttons in List!)
 
     @ViewBuilder
     private func voiceRow(name: String, quality: AVSpeechSynthesisVoiceQuality?, identifier: String?) -> some View {
-        Button {
-            selection = identifier
-        } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(name)
-                        .foregroundColor(.primary)
-                    if let quality {
-                        Text(TTSService.qualityDisplayName(quality))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+        let previewKey = identifier ?? "__auto__"
+        let isPreviewing = previewPlayer.activeVoiceKey == previewKey
+
+        HStack(spacing: 12) {
+            Button {
+                selection = identifier
+                ReadingEngine.shared.refreshConfigFromSettings()
+                HapticFeedback.selection()
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name)
+                            .foregroundColor(.primary)
+                        if let quality {
+                            Text(TTSService.qualityDisplayName(quality))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if selection == identifier {
+                        Image(systemName: "checkmark")
+                            .foregroundColor(Theme.accent)
+                            .fontWeight(.semibold)
                     }
                 }
-
-                Spacer()
-
-                Button {
-                    preview(identifier: identifier)
-                } label: {
-                    Image(systemName: testingVoiceId == identifier ? "speaker.wave.2.fill" : "play.circle")
-                        .foregroundColor(Theme.accent)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Nghe thử \(name)")
-
-                if selection == identifier {
-                    Image(systemName: "checkmark")
-                        .foregroundColor(Theme.accent)
-                        .fontWeight(.semibold)
-                }
+                .contentShape(Rectangle())
             }
-        }
-        .buttonStyle(.plain)
-    }
+            .buttonStyle(.plain)
 
-    // MARK: - Actions
-
-    private func preview(identifier: String?) {
-        previewSynthesizer.stopSpeaking(at: .immediate)
-        testingVoiceId = identifier
-        let utterance = AVSpeechUtterance(string: sample)
-        utterance.voice = identifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
-            ?? TTSService.bestVoice(for: languagePrefix == "vi" ? "vi-VN" : "en-US")
-        utterance.rate = SettingsManager.shared.settings.speechRate
-        previewSynthesizer.speak(utterance)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            if testingVoiceId == identifier { testingVoiceId = nil }
+            Button {
+                previewPlayer.preview(sample: sample, identifier: identifier, languagePrefix: languagePrefix)
+            } label: {
+                Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle")
+                    .font(.title3)
+                    .foregroundColor(isPreviewing ? Theme.danger : Theme.accent)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPreviewing ? "Dừng nghe thử \(name)" : "Nghe thử \(name)")
         }
     }
 }

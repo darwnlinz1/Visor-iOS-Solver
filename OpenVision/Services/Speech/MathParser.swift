@@ -1,14 +1,14 @@
 // OpenVision - MathParser.swift
-// Recursive-descent parser: MathLexer tokens → MathNode (PLAN.md §4.3). Never throws, never traps:
-// unknown commands become `.unknown`, stray tokens are skipped, nesting is capped.
+// Recursive-descent parser: MathLexer tokens -> MathNode (PLAN.md §4.3, v4.0 THPT & University).
+// Never throws, never traps: unknown commands become `.unknown`, stray tokens are skipped, nesting is capped.
 
 import Foundation
 
 struct MathParser {
     /// The tree and what the reader could not interpret (for the debug screen).
-    struct Result: Equatable {
+    struct Result: Equatable, Sendable {
         var node: MathNode
-        /// Unknown or unsupported command names, without the backslash ("foo", "partial").
+        /// Unknown or unsupported command names, without the backslash ("foo").
         var warnings: [String]
     }
 
@@ -32,10 +32,20 @@ struct MathParser {
     ]
     static let functionNameSet = Set(functionNames)
 
+    /// University function/operator commands recognized with `\cmd`, `\text{cmd}`, `\operatorname{cmd}`,
+    /// or `cmd(...)` (never accidentally triggered on bare implicit letter products like `tr` or `dim` without `(`).
+    static let universityOperatorNames: Set<String> = [
+        "rank", "tr", "ker", "Im", "span", "dim", "Var", "Cov", "div", "rot", "grad", "Pr",
+    ]
+    static let vectorCalcOperators: Set<String> = ["div", "rot", "grad"]
+
     /// Letters that name a function when "(" follows without a space: f(x), g(t), P(A).
     /// Other lowercase letters multiply: x(x+1), m(x-1). Every uppercase letter is a function or a
     /// point: F(x), A(1; 3).
     static let functionLetters: Set<Character> = ["f", "g", "h", "p", "q", "u", "v", "s", "y"]
+
+    /// Uppercase single-letter names that commonly denote solution sets / domains rather than geometry points.
+    private static let setOrIntervalNames: Set<String> = ["S", "D", "T"]
 
     /// Unit symbols recognised after a number. Compounds are built from these: "km/h", "m/s^2", "cm^2".
     static let unitSymbols: Set<String> = [
@@ -53,7 +63,7 @@ struct MathParser {
     // MARK: - State
 
     private enum Closer: Equatable {
-        case brace, paren, abs, setBrace, environment
+        case brace, paren, probParen, abs, norm, setBrace, angleBracket, floor, ceil, environment
     }
 
     private let tokens: [MathToken]
@@ -61,7 +71,6 @@ struct MathParser {
     private var depth = 0
     private var closers: [Closer] = []
     private var stopAtDifferential = 0
-    /// How many quantifier colons split the formula before this parser (bounds the recursion).
     private var colonSplits = 0
     private(set) var warnings: [String] = []
 
@@ -101,7 +110,12 @@ struct MathParser {
         switch (closer, kind) {
         case (.brace, .symbol("}")): return true
         case (.paren, .symbol(")")), (.paren, .symbol("]")): return true
+        case (.probParen, .symbol(")")): return true
         case (.abs, .symbol("|")): return true
+        case (.norm, .command("normbar")): return true
+        case (.angleBracket, .command("rangle")): return true
+        case (.floor, .command("rfloor")): return true
+        case (.ceil, .command("rceil")): return true
         case (.setBrace, .command("rbrace")), (.setBrace, .command("rightdot")): return true
         case (.environment, .rowBreak), (.environment, .symbol("&")): return true
         case (.environment, .command(let n)): return n.hasPrefix("end:")
@@ -113,11 +127,15 @@ struct MathParser {
     private func atTerminator() -> Bool {
         guard let k = kind() else { return true }
         if case .symbol("|") = k {
-            // A bar closes only the innermost absolute value (or a set-builder bar).
-            if let top = closers.last { return top == .abs || top == .setBrace }
+            if let top = closers.last { return top == .abs || top == .setBrace || top == .probParen }
             return false
         }
-        if case .command("mid") = k, closers.contains(.setBrace) { return true }
+        if case .command("normbar") = k {
+            return closers.last == .norm
+        }
+        if case .command("mid") = k, closers.contains(.setBrace) || closers.last == .probParen {
+            return true
+        }
         if case .symbol(":") = k, closers.last == .setBrace { return true }
         return closers.contains { closes(k, $0) }
     }
@@ -128,7 +146,8 @@ struct MathParser {
         case .rowBreak: return true
         case .symbol(let c): return [")", "]", "}", "&", "!", "'", "%", ".", "|", "^", "_"].contains(c)
         case .command(let n):
-            return n.hasPrefix("end:") || ["rbrace", "rightdot", "choose", "mid"].contains(n)
+            return n.hasPrefix("end:")
+                || ["rbrace", "rightdot", "choose", "mid", "rangle", "rfloor", "rceil"].contains(n)
         default: return false
         }
     }
@@ -141,14 +160,13 @@ struct MathParser {
         return parseItems()
     }
 
-    /// Everything from `pos` to the end, as one node.
     private mutating func parseItems() -> MathNode {
         var items: [MathNode] = []
         while !atEnd {
             let start = pos
             let node = parseList()
             if node != .empty { items.append(node) }
-            if !atEnd && pos == start { advance() }  // stray token: skip it
+            if !atEnd && pos == start { advance() }
             else if !atEnd, let k = kind(), isStrayToken(k) { advance() }
         }
         switch items.count {
@@ -160,24 +178,27 @@ struct MathParser {
 
     // MARK: - Colons that are not division
 
-    /// Relations that make `name: …` the equation of a line, plane or circle.
     private func isNamingRelation(_ kind: MathToken.Kind) -> Bool {
         switch kind {
-        case .symbol("="), .symbol("<"), .symbol(">"), .command("le"), .command("ge"), .command("neq"): return true
-        default: return false
+        case .symbol("="), .symbol("<"), .symbol(">"),
+             .command("le"), .command("ge"), .command("neq"), .command("mapsto"):
+            return true
+        default:
+            return false
         }
     }
 
-    /// `d: x + 2y - 3 = 0`, `\Delta: …`, `(P): 2x - y + z = 0`: a name, a colon read as a pause, then an
-    /// equation. The name is `d` or `\Delta` (with an optional subscript or prime: `d_1`, `d'`), or one
-    /// letter or Greek letter in round brackets (`(P)`, `(C)`, `(\alpha)`, `(d_1)`). Only at the start of
-    /// the formula, and only when a relation follows; `x : 3 = 4` stays a division.
+    /// `d: x + 2y - 3 = 0`, `\Delta: …`, `(P): 2x - y + z = 0`, `(Oxy): z = 0`, `(ABC): x + y + z - 1 = 0`,
+    /// `f: x \mapsto x^2`: a name, a colon read as a pause, then an equation or mapping.
     private mutating func parseNamingColon() -> MathNode? {
         let inBrackets: Bool
         switch (kind(), kind(1)) {
-        case (.letter("d")?, _), (.greek("Delta")?, _): inBrackets = false
-        case (.symbol("(")?, .letter?), (.symbol("(")?, .greek?): inBrackets = true
-        default: return nil
+        case (.letter("d")?, _), (.letter("f")?, _), (.letter("g")?, _), (.greek("Delta")?, _):
+            inBrackets = false
+        case (.symbol("(")?, .letter?), (.symbol("(")?, .greek?):
+            inBrackets = true
+        default:
+            return nil
         }
         let saved = (pos, warnings)
         let name = parsePostfix()
@@ -191,14 +212,20 @@ struct MathParser {
             (pos, warnings) = saved
             return nil
         }
+        // For bare `f:` / `g:`, require `\mapsto` or `->` so `f : 2 = 3` remains division.
+        if !inBrackets, case .identifier(let idName) = name, idName == "f" || idName == "g" {
+            let hasMap = tokens[(pos + 1)...].contains { $0.kind == .command("mapsto") || $0.kind == .command("to") }
+            guard hasMap else { (pos, warnings) = saved; return nil }
+        }
         advance()  // ":"
         return .list([name, parseItems()], separator: ":")
     }
 
-    /// `d`, `d_1`, `d'`, `\Delta_2` (or, with `anyLetter`, any letter or Greek letter written that way).
+    /// `d`, `d_1`, `d'`, `\Delta_2`, or inside brackets `(P)`, `(C)`, `(\alpha)`, `(Oxy)`, `(Oxz)`, `(ABC)`, `(P')`, `(P_1)`.
     private func isNamePart(_ node: MathNode, anyLetter: Bool) -> Bool {
         let isLetter = { (name: String) -> Bool in
-            anyLetter ? name.count == 1 || MathLexer.greekLetterNames.contains(name) : name == "d" || name == "Delta"
+            anyLetter ? name.count == 1 || MathLexer.greekLetterNames.contains(name)
+                      : name == "d" || name == "Delta" || name == "f" || name == "g"
         }
         switch node {
         case .identifier(let name):
@@ -207,13 +234,18 @@ struct MathParser {
             return isLetter(name) && sub.isAtomicTerm
         case .function(let f, nil):
             return f.primes > 0 && f.power == nil && f.base == nil && isLetter(f.name)
+        case .juxtaposition(let xs) where anyLetter && (2...4).contains(xs.count):
+            // Multi-letter 3D planes: (Oxy), (Oxz), (Oyz), (ABC), (SAB), (ABCD).
+            return xs.allSatisfy { item in
+                if case .identifier(let n) = item { return n.count == 1 }
+                return false
+            }
         default:
             return false
         }
     }
 
-    /// `\exists x \in \mathbb{R}: x^2 < 0` ("tồn tại … sao cho …") and `\forall x \in \mathbb{R}: x^2 \ge 0`
-    /// ("với mọi …, …"): the first colon outside brackets, after a quantifier, ends the quantifier clause.
+    /// `\exists x \in \mathbb{R}: x^2 < 0` and `\forall x \in \mathbb{R}: x^2 \ge 0`.
     private mutating func parseQuantifierColon() -> MathNode? {
         guard colonSplits < 8 else { return nil }
         var nesting = 0
@@ -244,7 +276,6 @@ struct MathParser {
         return nil
     }
 
-    /// Part of the tokens, parsed on its own (its warnings join this parser's).
     private mutating func parseSlice(_ slice: ArraySlice<MathToken>) -> MathNode {
         var parser = MathParser(tokens: Array(slice))
         parser.colonSplits = colonSplits + 1
@@ -272,6 +303,7 @@ struct MathParser {
     private func logicOperator() -> BinaryOperator? {
         switch commandName() {
         case "Rightarrow": return .implies
+        case "Leftarrow": return .impliedBy
         case "Leftrightarrow": return .iff
         case "land": return .and
         case "lor": return .or
@@ -304,6 +336,7 @@ struct MathParser {
             case "in": return .elementOf
             case "notin": return .notElementOf
             case "subset": return .subset
+            case "nsubset": return .notSubset
             case "supset": return .superset
             case "perp": return .perpendicular
             case "parallel": return .parallel
@@ -311,8 +344,10 @@ struct MathParser {
             case "sim": return .similar
             case "cong": return .congruent
             case "equiv": return .equivalent
+            case "nequiv": return .notEquivalent
             case "to": return .tendsTo
-            case "mid": return closers.contains(.setBrace) ? nil : .suchThat
+            case "mapsto": return .mapsTo
+            case "mid": return (closers.contains(.setBrace) || closers.last == .probParen) ? nil : .suchThat
             default: return nil
             }
         default: return nil
@@ -321,18 +356,35 @@ struct MathParser {
 
     private mutating func parseRelation() -> MathNode {
         var left = parseEvaluated()
-        var operand = left  // the operand right before the operator
-        while let op = relationOperator() {
+        var operand = left
+        while true {
+            if isCommand("xrightarrow") {
+                advance()
+                // Skip optional [below]
+                if isSymbol("[") {
+                    advance()
+                    closers.append(.paren)
+                    _ = parseList()
+                    closers.removeLast()
+                    if isSymbol("]") { advance() }
+                }
+                let label = parseArgument()
+                let right = parseEvaluated()
+                left = .annotatedArrow(left, label: label, right)
+                operand = right
+                continue
+            }
+            guard let op = relationOperator() else { break }
             advance()
             var right = parseEvaluated()
             if op == .equals, case .interval(false, let a, let b, false) = left,
                case .interval(false, let c, let d, false) = right {
-                // (x; y) = (1; 2): a solution pair, not two intervals.
                 left = .tuple([a, b])
                 right = .tuple([c, d])
-            } else if op == .equals, case .vector = operand, case .interval(false, let a, let b, false) = right,
+            } else if op == .equals, isPointOrVector(operand), case .interval(false, let a, let b, false) = right,
                       !isInfinity(a), !isInfinity(b) {
-                // \vec{u} = (1; 2): coordinates. S = (2; +\infty) and D = (1; +\infty) stay intervals.
+                // \vec{u} = (1; 2), M = (1; 2), A' = (1; 2), A_1 = (1; 2): coordinates, not an open interval.
+                // S = (2; +\infty) and D = (1; +\infty) stay intervals.
                 right = .tuple([a, b])
             }
             left = .binary(op, left, right)
@@ -341,7 +393,24 @@ struct MathParser {
         return left
     }
 
-    /// ∞, +∞, -∞.
+    private func isPointOrVector(_ node: MathNode) -> Bool {
+        switch node {
+        case .vector:
+            return true
+        case .identifier(let name):
+            guard name.count == 1, let first = name.first, first.isUppercase else { return false }
+            return !Self.setOrIntervalNames.contains(name)
+        case .subscript(.identifier(let name), _):
+            guard name.count == 1, let first = name.first, first.isUppercase else { return false }
+            return !Self.setOrIntervalNames.contains(name)
+        case .function(let f, nil):
+            guard f.name.count == 1, let first = f.name.first, first.isUppercase else { return false }
+            return !Self.setOrIntervalNames.contains(f.name)
+        default:
+            return false
+        }
+    }
+
     private func isInfinity(_ node: MathNode) -> Bool {
         switch node {
         case .symbol("infty"), .unary(.plus, .symbol("infty")), .unary(.minus, .symbol("infty")): return true
@@ -349,13 +418,37 @@ struct MathParser {
         }
     }
 
-    /// An additive expression, optionally followed by an evaluation bar `\Big|_a^b`.
+    /// An additive expression, optionally followed by an evaluation bar `\Big|_a^b` (including inside `|...|`
+    /// such as `\left| \left. F(x) \right|_0^1 \right|` when another closing `|` follows!).
     private mutating func parseEvaluated() -> MathNode {
         let node = parseAdditive()
-        guard isSymbol("|"), closers.last != .abs, isSymbol("_", 1) || isSymbol("^", 1) else { return node }
+        guard isSymbol("|"), isEvaluationBarHere() else { return node }
         advance()
         let (lower, upper) = parseScripts()
         return .evaluation(node, lower: lower, upper: upper)
+    }
+
+    private func isEvaluationBarHere() -> Bool {
+        guard isSymbol("|") else { return false }
+        let hasLower = isSymbol("_", 1)
+        let hasUpper = isSymbol("^", 1)
+        guard hasLower || hasUpper else { return false }
+        if closers.last != .abs { return true }
+        // Inside `|...|`: only treat `|_a^b` as an evaluation bar if `_` follows AND another closing `|`
+        // appears later for the outer `.abs` (so `|x|^2` closes `.abs` first!).
+        guard hasLower else { return false }
+        var j = pos + 1
+        var braceDepth = 0
+        while j < tokens.count {
+            switch tokens[j].kind {
+            case .symbol("{"): braceDepth += 1
+            case .symbol("}"): braceDepth = max(0, braceDepth - 1)
+            case .symbol("|") where braceDepth == 0: return true
+            default: break
+            }
+            j += 1
+        }
+        return false
     }
 
     private func additiveOperator() -> BinaryOperator? {
@@ -425,15 +518,18 @@ struct MathParser {
     // MARK: - Juxtaposition (implicit multiplication)
 
     private func isFunctionCommand(_ name: String) -> Bool {
-        Self.functionNameSet.contains(name) || ["int", "iint", "iiint", "oint", "sum", "prod"].contains(name)
+        Self.functionNameSet.contains(name)
+            || Self.universityOperatorNames.contains(name)
+            || ["int", "iint", "iiint", "oint", "sum", "prod"].contains(name)
     }
 
-    /// Whether the current token can begin an operand. `continuing` is true after another factor.
     private func canStartPrimary(continuing: Bool) -> Bool {
         guard let k = kind() else { return false }
         if case .symbol("|") = k {
-            if isSymbol("_", 1) || isSymbol("^", 1) { return false }  // evaluation bar
-            // In operand position a bar always opens |…|; after an operand it may close one.
+            if isEvaluationBarHere() { return false }
+            return continuing ? !atTerminator() : true
+        }
+        if case .command("normbar") = k {
             return continuing ? !atTerminator() : true
         }
         guard !atTerminator() else { return false }
@@ -447,9 +543,12 @@ struct MathParser {
             }
         case .command(let n):
             if n.hasPrefix("end:") { return false }
-            if ["rbrace", "rightdot", "choose", "mid", "times", "div", "circ", "pm", "mp", "cup", "cap",
-                "setminus", "neq", "le", "ge", "approx", "in", "notin", "subset", "supset", "perp", "parallel",
-                "nparallel", "sim", "cong", "equiv", "to", "Rightarrow", "Leftrightarrow", "land", "lor"].contains(n) {
+            if ["rbrace", "rightdot", "rangle", "rfloor", "rceil", "choose", "mid",
+                "times", "div", "circ", "pm", "mp", "cup", "cap", "setminus",
+                "neq", "le", "ge", "approx", "in", "notin", "subset", "nsubset", "supset",
+                "perp", "parallel", "nparallel", "sim", "cong", "equiv", "nequiv",
+                "to", "mapsto", "xrightarrow", "Rightarrow", "Leftarrow", "Leftrightarrow",
+                "land", "lor"].contains(n) {
                 return false
             }
             return true
@@ -463,7 +562,7 @@ struct MathParser {
             if stopAtFunctions, !factors.isEmpty, startsFunction() { break }
             let start = pos
             let factor = parsePostfix()
-            if pos == start { advance(); continue }  // never loop without progress
+            if pos == start { advance(); continue }
             if factor != .empty { factors.append(factor) }
             if case .number = factor, let unit = parseUnitAfterNumber() {
                 factors.append(unit)
@@ -476,15 +575,12 @@ struct MathParser {
         }
     }
 
-    /// True when the next operand is a named function or a big operator (\sin, \int, "cos").
     private func startsFunction() -> Bool {
         if let n = commandName() { return isFunctionCommand(n) || n == "lim" }
         if case .letter = kind() { return letterRunFunctionName() != nil }
         return false
     }
 
-    /// The adjacent letters starting at `pos` ("sinx" → ["s","i","n","x"]), at most 8: enough for
-    /// the longest function name, and linear on long runs of letters.
     private func letterRun() -> [Character] {
         var run: [Character] = []
         var j = pos
@@ -495,13 +591,18 @@ struct MathParser {
         return run
     }
 
-    /// The longest function name at the start of the letter run, if any.
     private func letterRunFunctionName() -> String? {
         let run = String(letterRun())
-        return Self.functionNames.first { run.hasPrefix($0) }
+        if let standard = Self.functionNames.first(where: { run.hasPrefix($0) }) { return standard }
+        // University bare operator names only match when directly followed by "(" (e.g. `rank(A)`, `Var(X)`).
+        if Self.universityOperatorNames.contains(run),
+           case .symbol("(")? = kind(run.count),
+           !(token(run.count)?.spaceBefore ?? true) {
+            return run
+        }
+        return nil
     }
 
-    /// "dx", "\,dt", "\mathrm{d}x", "d\theta" at the end of an integral body.
     private func isDifferentialAhead() -> Bool {
         let isD: Bool
         switch kind() {
@@ -514,10 +615,9 @@ struct MathParser {
         case .letter, .greek: break
         default: return false
         }
-        // What follows the variable must end the body.
         guard let after = token(2) else { return true }
         switch after.kind {
-        case .letter("d"): return true  // dx dy
+        case .letter("d"): return true
         case .symbol(let c): return ["=", "<", ">", "+", "-", ",", ";", ")", "]", "}", "|", "&"].contains(c)
         case .rowBreak: return true
         case .command(let n):
@@ -528,8 +628,9 @@ struct MathParser {
     }
 
     private let relationCommands: Set<String> = [
-        "neq", "le", "ge", "approx", "in", "notin", "subset", "supset", "perp", "parallel", "nparallel", "sim", "cong",
-        "equiv", "to", "Rightarrow", "Leftrightarrow", "pm", "mp",
+        "neq", "le", "ge", "approx", "in", "notin", "subset", "nsubset", "supset",
+        "perp", "parallel", "nparallel", "sim", "cong", "equiv", "nequiv",
+        "to", "mapsto", "Rightarrow", "Leftarrow", "Leftrightarrow", "pm", "mp",
     ]
 
     // MARK: - Postfix
@@ -542,7 +643,15 @@ struct MathParser {
                 base = makePower(base, parseScriptArgument())
             } else if case .symbol("_") = k {
                 advance()
-                base = .subscript(base, parseScriptArgument())
+                let sub = parseScriptArgument()
+                // Subscripted point or function: `A_1(1; 2)`, `M_0(1; 2; 3)`, `f_1(x)`.
+                if case .identifier(let name) = base, name.count == 1, let ch = name.first,
+                   isSymbol("("), !(token()?.spaceBefore ?? true),
+                   ch.isUppercase || Self.functionLetters.contains(ch) {
+                    base = .function(MathFunction(name: name, base: sub), parseCallArguments())
+                } else {
+                    base = .subscript(base, sub)
+                }
             } else if case .symbol("!") = k {
                 advance()
                 base = .unary(.factorial, base)
@@ -564,11 +673,23 @@ struct MathParser {
     }
 
     private mutating func makePower(_ base: MathNode, _ exponent: MathNode) -> MathNode {
+        // Higher-order derivative: `f^{(n)}(x)`, `y^{(4)}`, `g^{(k)}(t)`.
+        if case .identifier(let name) = base, name.count == 1,
+           case .group(let order) = exponent, order != .empty {
+            let hasCallArg = isSymbol("(") && !(token()?.spaceBefore ?? true)
+            if hasCallArg {
+                let arg = parseCallArguments()
+                return .higherDerivative(function: base, order: order, argument: arg)
+            }
+            if ["f", "g", "h", "y", "u", "v"].contains(name) {
+                return .higherDerivative(function: base, order: order, argument: nil)
+            }
+        }
         switch exponent {
         case .symbol("circ"):
             return .unary(.degree, base)
         case .identifier("o") where isNumber(base):
-            return .unary(.degree, base)  // "30^o", common in Vietnamese typing
+            return .unary(.degree, base)
         case .symbol("prime"):
             return makePrime(base, 1)
         default:
@@ -593,7 +714,7 @@ struct MathParser {
             f.primes += primes
             return .function(f, arg)
         case .number:
-            return base  // 30' (minutes): not read
+            return base
         default:
             return .function(MathFunction(name: "", primes: primes), base)
         }
@@ -611,12 +732,10 @@ struct MathParser {
         return node
     }
 
-    /// The argument of ^ or _: a braced group, a sign and one operand, a whole number, one letter.
     private mutating func parseScriptArgument() -> MathNode {
         guard let k = kind() else { return .empty }
         switch k {
         case .symbol("{"):
-            // ^{\circ}, ^{\prime}
             if isSymbol("}", 2), let name = commandName(1), name == "circ" || name == "prime" {
                 pos += 3
                 return .symbol(name)
@@ -651,7 +770,6 @@ struct MathParser {
         }
     }
 
-    /// `_a^b` / `^b_a` in either order.
     private mutating func parseScripts() -> (MathNode?, MathNode?) {
         var lower: MathNode?
         var upper: MathNode?
@@ -712,6 +830,13 @@ struct MathParser {
 
     private mutating func textNode(_ content: String, _ style: MathToken.TextStyle) -> MathNode {
         let trimmed = content.trimmingCharacters(in: .whitespaces)
+        if Self.vectorCalcOperators.contains(trimmed) {
+            let arg = parseTerm()
+            return .vectorOp(trimmed, arg)
+        }
+        if Self.universityOperatorNames.contains(trimmed) {
+            return parseFunctionTail(MathFunction(name: trimmed))
+        }
         switch style {
         case .words:
             return .text(content)
@@ -728,11 +853,37 @@ struct MathParser {
         if let name = letterRunFunctionName() {
             for _ in 0..<name.count { advance() }
             if name == "lim" { return parseLimitTail() }
+            if Self.vectorCalcOperators.contains(name) {
+                return .vectorOp(name, parseCallArguments())
+            }
             return parseFunctionTail(MathFunction(name: name))
         }
         guard case .letter(let c)? = kind() else { advance(); return .empty }
         advance()
         let identifier = MathNode.identifier(String(c))
+
+        // Distance notation: `d(A; (P))`, `d(M; d)`, `d(A, B)`.
+        if c == "d", isSymbol("("), !(token()?.spaceBefore ?? true) {
+            let saved = (pos, warnings)
+            let arg = parseCallArguments()
+            if case .tuple(let xs) = arg, xs.count == 2 {
+                return .distance(xs[0], xs[1])
+            }
+            (pos, warnings) = saved
+            return identifier
+        }
+
+        // Expectation `E[X]`.
+        if c == "E", isSymbol("["), !(token()?.spaceBefore ?? true) {
+            let inner = parseParenthesized().unwrappingGroups
+            return .expectation(inner)
+        }
+
+        // Conditional probability `P(A | B)` / `P(A \mid B)` or regular `P(A)`.
+        if c == "P", isSymbol("("), !(token()?.spaceBefore ?? true) {
+            return parseProbabilityCall(name: "P")
+        }
+
         // f(x), g(t), A(1; 3): a call when "(" follows without a space.
         if isSymbol("("), !(token()?.spaceBefore ?? true), Self.functionLetters.contains(c) || c.isUppercase {
             return .function(MathFunction(name: String(c)), parseCallArguments())
@@ -740,7 +891,38 @@ struct MathParser {
         return identifier
     }
 
-    /// `(x)`, `(x; y)`: a single argument, or a tuple of them.
+    /// Parses `P(A | B)`, `P(A \mid B)`, `P(\overline{A})`, `P(1; 2)`.
+    private mutating func parseProbabilityCall(name: String) -> MathNode {
+        advance() // "("
+        let savedStop = stopAtDifferential
+        stopAtDifferential = 0
+        closers.append(.probParen)
+        defer {
+            closers.removeLast()
+            stopAtDifferential = savedStop
+        }
+        let first = parseLogic()
+        if isSymbol("|") || isCommand("mid") {
+            advance()
+            let condition = parseList()
+            if isSymbol(")") { advance() }
+            return .conditionalProb(first, condition)
+        }
+        // Multiple items like `P(1; 2)` (a point named P!)
+        if isSymbol(";") || isSymbol(",") {
+            var items = first == .empty ? [] : [first]
+            while isSymbol(";") || isSymbol(",") {
+                advance()
+                let next = parseLogic()
+                if next != .empty { items.append(next) }
+            }
+            if isSymbol(")") { advance() }
+            return .function(MathFunction(name: name), .tuple(items))
+        }
+        if isSymbol(")") { advance() }
+        return .function(MathFunction(name: name), first)
+    }
+
     private mutating func parseCallArguments() -> MathNode {
         let node = parseParenthesized()
         switch node {
@@ -751,7 +933,6 @@ struct MathParser {
     }
 
     private mutating func parseBraced() -> MathNode {
-        // Current token is "{".
         advance()
         let savedStop = stopAtDifferential
         stopAtDifferential = 0
@@ -779,8 +960,6 @@ struct MathParser {
         }
     }
 
-    /// A sub-parse stopped on a token the current construct (top of `closers`) does not own.
-    /// Returns true when an enclosing construct owns it (leave it there); otherwise skips it.
     private mutating func leaveOrSkipStray() -> Bool {
         guard let k = kind() else { return true }
         if closers.dropLast().contains(where: { closes(k, $0) }) { return true }
@@ -797,7 +976,42 @@ struct MathParser {
         return .abs(content)
     }
 
-    /// `( … )` or `[ … ]`: a group, an interval, a tuple, a matrix or a `\left[` alternative.
+    private mutating func parseNorm() -> MathNode {
+        advance()  // normbar
+        closers.append(.norm)
+        let content = parseList()
+        closers.removeLast()
+        if isCommand("normbar") { advance() }
+        var p: MathNode? = nil
+        if isSymbol("_") {
+            advance()
+            p = parseScriptArgument()
+        }
+        return .norm(content, p: p)
+    }
+
+    private mutating func parseInnerProduct() -> MathNode {
+        advance()  // langle
+        let savedStop = stopAtDifferential
+        stopAtDifferential = 0
+        closers.append(.angleBracket)
+        defer {
+            closers.removeLast()
+            stopAtDifferential = savedStop
+        }
+        var items: [MathNode] = []
+        while !atEnd {
+            let elem = parseLogic()
+            if elem != .empty { items.append(elem) }
+            if isSymbol(",") || isSymbol(";") { advance(); continue }
+            if isCommand("rangle") || atEnd || leaveOrSkipStray() { break }
+        }
+        if isCommand("rangle") { advance() }
+        if items.count == 2 { return .innerProduct(items[0], items[1]) }
+        if items.count == 1 { return .group(items[0]) }
+        return .tuple(items)
+    }
+
     private mutating func parseParenthesized() -> MathNode {
         let opensSquare = isSymbol("[")
         advance()
@@ -842,13 +1056,17 @@ struct MathParser {
             }
             return .group(inner)
         }
+        // Vietnamese cross product `[\vec{u}, \vec{v}]` (two vectors in square brackets).
+        if opensSquare && closesSquare && items.count == 2,
+           case .vector = items[0], case .vector = items[1] {
+            return .crossProduct(items[0], items[1])
+        }
         if items.count == 2, separator == ";" || opensSquare || closesSquare {
             return .interval(lowerClosed: opensSquare, items[0], items[1], upperClosed: closesSquare)
         }
         return .tuple(items)
     }
 
-    /// `\{ … \}`: a set, a set-builder, or (with an environment and `\right.`) a system.
     private mutating func parseSetLiteral() -> MathNode {
         advance()  // \{
         let savedStop = stopAtDifferential
@@ -884,7 +1102,6 @@ struct MathParser {
         return .set(elements)
     }
 
-    /// Rows and columns of `\begin{…} … \end{…}` (current token: the begin command).
     private mutating func parseEnvironmentRows() -> [[MathNode]] {
         advance()  // begin:…
         closers.append(.environment)
@@ -937,8 +1154,20 @@ struct MathParser {
         switch name {
         case "frac":
             advance()
+            let warnBaseline = warnings.count
             let numerator = parseArgument()
             let denominator = parseArgument()
+            if let partial = tryMakePartialDerivative(numerator: numerator, denominator: denominator) {
+                // Valid partial derivative: remove any `"partial"` warnings added while parsing it.
+                if warnings.count > warnBaseline {
+                    warnings = Array(warnings[..<warnBaseline])
+                        + warnings[warnBaseline...].filter { $0 != "partial" }
+                }
+                return partial
+            }
+            if let leibniz = tryMakeLeibnizDerivative(numerator: numerator, denominator: denominator) {
+                return leibniz
+            }
             return .fraction(numerator, denominator)
         case "sqrt":
             advance()
@@ -962,9 +1191,61 @@ struct MathParser {
         case "widehat":
             advance()
             return .angle(parseArgument())
-        case "overline", "mathbf":
+        case "hat":
+            advance()
+            let arg = parseArgument()
+            if isThreeUppercasePoints(arg) { return .angle(arg) }
+            return .hat(arg)
+        case "overline":
+            advance()
+            return .overline(parseArgument())
+        case "mathbf":
             advance()
             return parseArgument()
+        case "cancel":
+            advance()
+            return .cancelled(parseArgument())
+        case "underbrace":
+            advance()
+            let body = parseArgument()
+            var label: MathNode? = nil
+            if isSymbol("_") {
+                advance()
+                label = parseScriptArgument()
+            }
+            return .underbrace(body, label: label)
+        case "overbrace":
+            advance()
+            let body = parseArgument()
+            var label: MathNode? = nil
+            if isSymbol("^") {
+                advance()
+                label = parseScriptArgument()
+            }
+            return .overbrace(body, label: label)
+        case "stackrel":
+            advance()
+            let top = parseArgument()
+            let base = parseArgument()
+            return .stacked(top: top, base: base)
+        case "normbar":
+            return parseNorm()
+        case "langle":
+            return parseInnerProduct()
+        case "lfloor":
+            advance()
+            closers.append(.floor)
+            let inner = parseList()
+            closers.removeLast()
+            if isCommand("rfloor") { advance() }
+            return .floor(inner)
+        case "lceil":
+            advance()
+            closers.append(.ceil)
+            let inner = parseList()
+            closers.removeLast()
+            if isCommand("rceil") { advance() }
+            return .ceil(inner)
         case "angle":
             advance()
             return .angle(parsePointNames())
@@ -974,10 +1255,25 @@ struct MathParser {
         case "mathbb":
             advance()
             let arg = parseArgument()
-            if case .identifier(let letter) = arg, let set = ["R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ"][letter] {
-                return .symbol(set)
+            if case .identifier(let letter) = arg {
+                if letter == "E", (isSymbol("[") || isSymbol("(")), !(token()?.spaceBefore ?? true) {
+                    let inner = parseParenthesized().unwrappingGroups
+                    return .expectation(inner)
+                }
+                if letter == "P", isSymbol("("), !(token()?.spaceBefore ?? true) {
+                    return parseProbabilityCall(name: "P")
+                }
+                if let set = ["R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ", "E": "𝔼", "P": "ℙ"][letter] {
+                    return .symbol(set)
+                }
             }
             return arg
+        case "nabla":
+            advance()
+            if canStartPrimary(continuing: false) {
+                return .vectorOp("nabla", parseTerm())
+            }
+            return .symbol("nabla")
         case "infty", "emptyset", "forall", "exists", "nexists", "neg", "therefore", "because", "dots":
             advance()
             return .symbol(name)
@@ -1007,6 +1303,10 @@ struct MathParser {
         case "lim":
             advance()
             return parseLimitTail()
+        case "Pr":
+            advance()
+            if isSymbol("(") { return parseProbabilityCall(name: "P") }
+            return parseFunctionTail(MathFunction(name: "Pr"))
         default:
             if name.hasPrefix("begin:") {
                 let env = String(name.dropFirst("begin:".count))
@@ -1018,12 +1318,103 @@ struct MathParser {
                 default: return .matrix(rows, style: .rows)
                 }
             }
-            if Self.functionNameSet.contains(name) {
+            if Self.vectorCalcOperators.contains(name) {
+                advance()
+                return .vectorOp(name, parseTerm())
+            }
+            if Self.functionNameSet.contains(name) || Self.universityOperatorNames.contains(name) {
                 advance()
                 return parseFunctionTail(MathFunction(name: name))
             }
             return parseUnknownCommand(name)
         }
+    }
+
+    private func isThreeUppercasePoints(_ node: MathNode) -> Bool {
+        guard case .juxtaposition(let xs) = node, xs.count == 3 else { return false }
+        return xs.allSatisfy { item in
+            if case .identifier(let n) = item, n.count == 1, let ch = n.first { return ch.isUppercase }
+            return false
+        }
+    }
+
+    // MARK: - University derivative recognizers
+
+    /// Recognizes `\frac{\partial f}{\partial x}`, `\frac{\partial^2 z}{\partial x \partial y}`,
+    /// `\frac{\partial^2 f}{\partial x^2}`, `\frac{\partial}{\partial x}`.
+    private func tryMakePartialDerivative(numerator: MathNode, denominator: MathNode) -> MathNode? {
+        let numFactors = flattenedFactors(numerator)
+        guard let firstNum = numFactors.first else { return nil }
+        let order: MathNode?
+        switch firstNum {
+        case .symbol("partial"):
+            order = nil
+        case .power(.symbol("partial"), let n):
+            order = n
+        default:
+            return nil
+        }
+        let fnParts = Array(numFactors.dropFirst())
+        let fn: MathNode? = fnParts.isEmpty ? nil : (fnParts.count == 1 ? fnParts[0] : .juxtaposition(fnParts))
+
+        let denFactors = flattenedFactors(denominator)
+        var vars: [MathNode] = []
+        var i = 0
+        while i < denFactors.count {
+            guard denFactors[i] == .symbol("partial"), i + 1 < denFactors.count else { return nil }
+            let next = denFactors[i + 1]
+            if case .power(let v, _) = next {
+                vars.append(v)
+            } else {
+                vars.append(next)
+            }
+            i += 2
+        }
+        guard !vars.isEmpty else { return nil }
+        return .partialDerivative(order: order, function: fn, variables: vars)
+    }
+
+    /// Recognizes `\frac{dy}{dx}`, `\frac{d^2y}{dx^2}`, `\frac{df}{dt}`, `\frac{d}{dx}`.
+    private func tryMakeLeibnizDerivative(numerator: MathNode, denominator: MathNode) -> MathNode? {
+        let numFactors = flattenedFactors(numerator)
+        guard let firstNum = numFactors.first else { return nil }
+        let order: MathNode?
+        switch firstNum {
+        case .identifier("d"):
+            order = nil
+        case .power(.identifier("d"), let n):
+            order = n
+        default:
+            return nil
+        }
+        let fnParts = Array(numFactors.dropFirst())
+        let fn: MathNode?
+        if fnParts.isEmpty {
+            fn = nil
+        } else if fnParts.count == 1, case .identifier(let fName) = fnParts[0], fName.count == 1 {
+            fn = fnParts[0]
+        } else {
+            return nil
+        }
+
+        let denFactors = flattenedFactors(denominator)
+        guard denFactors.count == 2, denFactors[0] == .identifier("d") else { return nil }
+        let variable: MathNode
+        if let order {
+            guard case .power(let v, let denOrder) = denFactors[1], denOrder == order,
+                  case .identifier(let vName) = v, vName.count == 1 else { return nil }
+            variable = v
+        } else {
+            guard case .identifier(let vName) = denFactors[1], vName.count == 1 else { return nil }
+            variable = denFactors[1]
+        }
+        if let fn, fn == variable { return nil } // `\frac{dx}{dx}` stays fraction
+        return .leibnizDerivative(order: order, function: fn, variable: variable)
+    }
+
+    private func flattenedFactors(_ node: MathNode) -> [MathNode] {
+        if case .juxtaposition(let xs) = node { return xs.flatMap { flattenedFactors($0) } }
+        return [node]
     }
 
     private mutating func parseUnknownCommand(_ name: String) -> MathNode {
@@ -1045,7 +1436,6 @@ struct MathParser {
         return .unknown(name, args.filter { $0 != .empty })
     }
 
-    /// `\angle ABC`, `\triangle ABC`: the adjacent capital letters (or a braced group).
     private mutating func parsePointNames() -> MathNode {
         if isSymbol("{") { return parseBraced() }
         var names: [MathNode] = []
@@ -1065,8 +1455,6 @@ struct MathParser {
         }
     }
 
-    /// `ΔABC`, `\Delta ABC`: Δ followed by exactly three adjacent capital point letters is a triangle, the
-    /// way Vietnamese textbooks write it. `\Delta = …`, `\Delta x`, `Δ'`, `\Delta AB` keep the letter.
     private mutating func trianglePointsAfterDelta() -> MathNode? {
         var points: [MathNode] = []
         for n in 0..<3 {
@@ -1075,12 +1463,11 @@ struct MathParser {
             }
             points.append(.identifier(String(c)))
         }
-        if case .letter? = kind(3), token(3)?.spaceBefore == false { return nil }  // ΔABCD: not three points
+        if case .letter? = kind(3), token(3)?.spaceBefore == false { return nil }
         pos += 3
         return .juxtaposition(points)
     }
 
-    /// The operand of \sum, \prod, \lim: one term (stops at + - and relations).
     private mutating func parseTerm() -> MathNode {
         guard depth < Self.maxDepth else { return .empty }
         depth += 1
@@ -1109,7 +1496,7 @@ struct MathParser {
         defer { depth -= 1 }
         var argument = parseJuxtaposition(stopAtFunctions: true)
         if argument == .empty, isSymbol("-") {
-            argument = parseUnary()  // \sin -x
+            argument = parseUnary()
         }
         return .function(f, argument == .empty ? nil : argument)
     }
@@ -1127,7 +1514,31 @@ struct MathParser {
                 variable = sub
             }
         }
-        let body = parseTerm()
+        guard depth < Self.maxDepth else {
+            return .limit(variable: variable, target: target, body: nil)
+        }
+        depth += 1
+        defer { depth -= 1 }
+        var body = parseMultiplicative()
+        // Support unparenthesized additive limit expressions like `\lim_{x \to +\infty} \sqrt{x^2+x} - x`
+        // when the trailing additive term uses the limit variable and is NOT a second `\lim`.
+        if case .identifier(let varName)? = variable, body != .empty {
+            while let op = additiveOperator(), op == .plus || op == .minus {
+                let saved = (pos, warnings)
+                advance()
+                if isCommand("lim") || letterRunFunctionName() == "lim" {
+                    (pos, warnings) = saved
+                    break
+                }
+                let rhs = parseMultiplicative()
+                if rhs != .empty && rhs.containsIdentifier(varName) {
+                    body = .binary(op, body, rhs)
+                } else {
+                    (pos, warnings) = saved
+                    break
+                }
+            }
+        }
         return .limit(variable: variable, target: target, body: body == .empty ? nil : body)
     }
 
@@ -1141,9 +1552,28 @@ struct MathParser {
         }
         let (lower, upper) = parseScripts()
         stopAtDifferential += 1
-        let body = depth < Self.maxDepth ? parseAdditive() : MathNode.empty
+        var body: MathNode = .empty
+        var embeddedVar: MathNode? = nil
+        if depth < Self.maxDepth {
+            let first = parseMultiplicative()
+            if !isDifferentialAhead(), let extracted = extractEmbeddedDifferential(from: first) {
+                // `\int_0^1 \frac{dx}{x+1} + 2`: `dx` was inside the fraction numerator!
+                // Stop BEFORE `+ 2` so `+ 2` stays outside the integral.
+                body = extracted.body
+                embeddedVar = extracted.variable
+            } else {
+                var acc = first
+                while let op = additiveOperator(), !isDifferentialAhead() {
+                    advance()
+                    let rhs = parseMultiplicative()
+                    acc = .binary(op, acc, rhs)
+                }
+                body = acc
+            }
+        }
         stopAtDifferential -= 1
-        var variables: [MathNode] = []
+
+        var variables: [MathNode] = embeddedVar.map { [$0] } ?? []
         while isDifferentialAhead() {
             advance()  // d
             switch kind() {
@@ -1162,9 +1592,25 @@ struct MathParser {
         return .integral(kind: integralKind, lower: lower, upper: upper, body: body, variable: variable)
     }
 
+    /// Detects `\frac{dx}{x+1}` or `\frac{2x\,dx}{x^2+1}` inside an integral body and splits out `dx`.
+    private func extractEmbeddedDifferential(from node: MathNode) -> (body: MathNode, variable: MathNode)? {
+        guard case .fraction(let num, let den) = node else { return nil }
+        let factors = flattenedFactors(num)
+        guard factors.count >= 2 else { return nil }
+        let n = factors.count
+        guard factors[n - 2] == .identifier("d"), case .identifier(let v) = factors[n - 1] else { return nil }
+        let remaining = Array(factors.dropLast(2))
+        let newNum: MathNode
+        switch remaining.count {
+        case 0: newNum = .number("1")
+        case 1: newNum = remaining[0]
+        default: newNum = .juxtaposition(remaining)
+        }
+        return (.fraction(newNum, den), .identifier(v))
+    }
+
     // MARK: - Units
 
-    /// A unit right after a number: "5 cm", "3 m/s", "60 km/h", "12 cm^2", "5\,\text{cm}".
     private mutating func parseUnitAfterNumber() -> MathNode? {
         guard let first = token() else { return nil }
         switch first.kind {
@@ -1172,7 +1618,6 @@ struct MathParser {
             let trimmed = content.trimmingCharacters(in: .whitespaces)
             guard Self.unitSymbols.contains(trimmed) || compoundUnitIsValid(trimmed) else { return nil }
             advance()
-            // `\text{ cm}^2`, `\mathrm{m/s}^2`: the exponent belongs to the unit.
             if let (e, used) = unitExponent(at: pos), compoundUnitIsValid(trimmed + "^" + e) {
                 for _ in 0..<used { advance() }
                 return .unit(trimmed + "^" + e)
@@ -1186,7 +1631,6 @@ struct MathParser {
         default:
             return nil
         }
-        // Collect a candidate: letters, optionally "/" letters, optionally ^2 / ^3.
         var candidates: [(text: String, count: Int)] = []
         let (text, afterHead) = adjacentLetters(at: pos)
         let j = afterHead
@@ -1218,7 +1662,6 @@ struct MathParser {
         return nil
     }
 
-    /// "^2", "^{2}" (also what "²" lexes to) right after a unit: the exponent and the tokens used.
     private func unitExponent(at j: Int) -> (String, Int)? {
         guard j < tokens.count, case .symbol("^") = tokens[j].kind else { return nil }
         if j + 1 < tokens.count, case .number(let e) = tokens[j + 1].kind, e == "2" || e == "3" { return (e, 2) }
@@ -1239,7 +1682,6 @@ struct MathParser {
         return (s, k)
     }
 
-    /// "cm", "km/h", "m/s^2", "cm^3".
     private func compoundUnitIsValid(_ text: String) -> Bool {
         let parts = text.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard (1...2).contains(parts.count) else { return false }
@@ -1263,13 +1705,12 @@ private extension MathToken.Kind {
         }
     }
 
-    /// Tokens after which "5 m" is a quantity: end of the formula, a relation, a separator, a bracket.
     var endsQuantity: Bool {
         switch self {
         case .symbol(let c): return ["=", "<", ">", ",", ";", ")", "]", "}", "+", "-", "|", "&", "."].contains(c)
         case .command(let n):
-            return n.hasPrefix("end:") || ["neq", "le", "ge", "approx", "Rightarrow", "Leftrightarrow", "rbrace",
-                                          "rightdot", "times", "pm", "to"].contains(n)
+            return n.hasPrefix("end:") || ["neq", "le", "ge", "approx", "Rightarrow", "Leftarrow", "Leftrightarrow",
+                                           "rbrace", "rightdot", "times", "pm", "to"].contains(n)
         case .rowBreak, .text: return true
         default: return false
         }

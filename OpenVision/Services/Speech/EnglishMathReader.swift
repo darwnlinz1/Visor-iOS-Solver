@@ -1,11 +1,10 @@
 // OpenVision - EnglishMathReader.swift
-// Minimal English reading of a MathNode for answers in English (PLAN.md §4.3). Takes over the
-// English words of TTSService's SpokenMath. Pure Swift, Foundation only.
+// Minimal English reading of a MathNode for answers in English (PLAN.md §4.3, v4.0 THPT & University).
+// Pure Swift, Foundation only, Sendable.
 
 import Foundation
 
-struct EnglishMathReader {
-    /// A formula as speech pieces (all `isMath: true`).
+struct EnglishMathReader: Sendable {
     func pieces(for node: MathNode) -> [SpeechPiece] {
         VietMathSpeech.pieces(from: items(for: node), isMath: true)
     }
@@ -37,6 +36,7 @@ struct EnglishMathReader {
         case .elementOf: return "is in"
         case .notElementOf: return "is not in"
         case .subset: return "is a subset of"
+        case .notSubset: return "is not a subset of"
         case .superset: return "is a superset of"
         case .union: return "union"
         case .intersection: return "intersect"
@@ -47,9 +47,12 @@ struct EnglishMathReader {
         case .similar: return "is similar to"
         case .congruent: return "is congruent to"
         case .equivalent: return "is equivalent to"
+        case .notEquivalent: return "is not equivalent to"
         case .implies: return "implies"
+        case .impliedBy: return "is implied by"
         case .iff: return "if and only if"
         case .tendsTo: return "approaches"
+        case .mapsTo: return "maps to"
         case .and: return "and"
         case .or: return "or"
         case .compose: return "composed with"
@@ -65,14 +68,18 @@ struct EnglishMathReader {
         "ln": "the natural log", "lg": "log", "exp": "e to the", "max": "the maximum", "min": "the minimum",
         "gcd": "the greatest common divisor", "lcm": "the least common multiple", "det": "the determinant",
         "sgn": "the sign",
+        "rank": "the rank", "tr": "the trace", "ker": "the kernel", "Im": "the image",
+        "span": "the span", "dim": "the dimension", "Var": "the variance", "Cov": "the covariance",
+        "div": "the divergence", "rot": "the curl", "grad": "the gradient", "Pr": "the probability",
     ]
 
     static let symbols: [String: String] = [
         "infty": "infinity", "emptyset": "the empty set", "forall": "for all", "exists": "there exists",
         "nexists": "there is no", "neg": "not", "therefore": "therefore", "because": "because",
-        "dots": "and so on", "partial": "partial", "ℝ": "the real numbers", "ℕ": "the natural numbers",
-        "ℤ": "the integers", "ℚ": "the rational numbers", "ℂ": "the complex numbers", "circ": "degrees",
-        "prime": "prime",
+        "dots": "and so on", "partial": "partial", "nabla": "gradient",
+        "ℝ": "the real numbers", "ℕ": "the natural numbers", "ℤ": "the integers",
+        "ℚ": "the rational numbers", "ℂ": "the complex numbers", "𝔼": "expectation", "ℙ": "probability",
+        "circ": "degrees", "prime": "prime",
     ]
 
     static let units: [String: (plural: String, singular: String)] = [
@@ -92,7 +99,6 @@ struct EnglishMathReader {
         "rad": ("radians", "radian"), "Ω": ("ohms", "ohm"),
     ]
 
-    /// "km/h" → "kilometers per hour", "cm^2" → "square centimeters", "m/s^2" → "meters per second squared".
     static func unit(_ symbol: String) -> String {
         let parts = symbol.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         return parts.enumerated().map { index, part -> String in
@@ -175,6 +181,67 @@ struct EnglishMathReader {
             return read(x) + pauseUnlessAtomic(x)
         case .abs(let x):
             return [w("the absolute value of")] + read(x) + pauseUnlessAtomic(x)
+        case .norm(let x, let p):
+            if let p, p != .empty {
+                return [w("the")] + read(p) + [w("norm of")] + read(x)
+            }
+            return [w("the norm of")] + read(x)
+        case .overline(let x):
+            return read(x) + [w("bar")]
+        case .hat(let x):
+            if case .identifier(let n) = x, ["i", "j", "k"].contains(n) {
+                return [w("unit vector"), w(n)]
+            }
+            return read(x) + [w("hat")]
+        case .crossProduct(let u, let v):
+            return [w("the cross product of")] + read(u) + [w("and")] + read(v)
+        case .innerProduct(let u, let v):
+            return [w("the inner product of")] + read(u) + [w("and")] + read(v)
+        case .distance(let a, let b):
+            return [w("the distance from")] + read(a) + [w("to")] + read(b)
+        case .conditionalProb(let event, let given):
+            return [w("the probability of")] + read(event) + [w("given")] + read(given)
+        case .floor(let x):
+            return [w("the floor of")] + read(x)
+        case .ceil(let x):
+            return [w("the ceiling of")] + read(x)
+        case .cancelled(let x):
+            return [w("cancel")] + read(x)
+        case .underbrace(let x, let label), .overbrace(let x, let label):
+            if let label, label != .empty {
+                return read(x) + [.punct(","), w("labeled")] + read(label)
+            }
+            return read(x)
+        case .annotatedArrow(let l, let label, let r):
+            return read(l) + [w("maps via")] + read(label) + [w("to")] + read(r)
+        case .stacked(let top, let base):
+            return read(base) + [w("with")] + read(top)
+        case .partialDerivative(let order, let fn, let vars):
+            var out: [MathReadingItem] = [w("the")]
+            if let order { out += read(order) + [w("order")] }
+            out.append(w("partial derivative"))
+            if let fn { out += [w("of")] + read(fn) }
+            out.append(w("with respect to"))
+            for (idx, v) in vars.enumerated() {
+                if idx > 0 { out.append(w("and")) }
+                out += read(v)
+            }
+            return out
+        case .leibnizDerivative(let order, let fn, let v):
+            var out: [MathReadingItem] = [w("the")]
+            if let order { out += read(order) + [w("order")] }
+            out.append(w("derivative"))
+            if let fn { out += [w("of")] + read(fn) }
+            return out + [w("with respect to")] + read(v)
+        case .higherDerivative(let fn, let order, let arg):
+            var out = [w("the derivative of order")] + read(order) + [w("of")] + read(fn)
+            if let arg { out += [w("at")] + read(arg) }
+            return out
+        case .expectation(let x):
+            return [w("the expectation of")] + read(x)
+        case .vectorOp(let opName, let arg):
+            let spoken = Self.functionNames[opName == "nabla" ? "grad" : opName] ?? opName
+            return [w(spoken), w("of")] + read(arg)
         case .integral(_, let lower, let upper, let body, let variable):
             var out: [MathReadingItem] = [w("the integral")]
             if let lower { out += [w("from")] + read(lower) }
@@ -193,8 +260,10 @@ struct EnglishMathReader {
                 out += [w("as")] + read(variable)
                 if let target { out += [w("approaches")] + read(target) }
             }
-            out.append(w("of"))
-            if let body { out += read(body) }
+            if let body, body != .empty {
+                out.append(w("of"))
+                out += read(body)
+            }
             return out
         case .sum(let from, let to, let body), .product(let from, let to, let body):
             var out: [MathReadingItem]
@@ -230,8 +299,8 @@ struct EnglishMathReader {
         case .list(let xs, let separator):
             return joined(xs.map { read($0) }, by: .punct(String(separator)))
         case .cases(let rows):
-            // A piecewise row reads "value if condition", unless the condition has its own words.
-            let conditional = rows.allSatisfy { $0.count >= 2 && $0[0].topRelation == nil }
+            let aligned = rows.allSatisfy { $0.count >= 2 && $0[1].startsWithRelation }
+            let conditional = !aligned && rows.allSatisfy { $0.count >= 2 && $0[0].topRelation == nil }
             let readings = rows.map { row -> [MathReadingItem] in
                 guard conditional, !row[1].startsWithWordsOrNothing else { return row.flatMap { read($0) } }
                 return read(row[0]) + [w("if")] + row.dropFirst().flatMap { read($0) }
@@ -298,6 +367,9 @@ struct EnglishMathReader {
             return read(base) + [w(sign == .plus ? "plus" : "minus")]
         }
         if case .symbol("*") = exponent { return read(base) + [w("star")] }
+        if case .identifier("T") = exponent, case .identifier(let n) = base, n.count == 1, n.first?.isUppercase == true {
+            return read(base) + [w("transpose")]
+        }
         let exponentWords: [MathReadingItem]
         switch exponent.integerValue {
         case 2?: exponentWords = [w("squared")]
@@ -320,8 +392,8 @@ struct EnglishMathReader {
         }
         var out: [MathReadingItem]
         if f.name.count == 1 || MathLexer.greekLetterNames.contains(f.name) {
-            // A variable: f'(x), y'', Δ' ("delta prime").
             out = [w(f.name.count == 1 ? f.name : f.name.lowercased())]
+            if let base = f.base { out += [w("sub")] + read(base) }
             switch f.primes {
             case 0: break
             case 1: out.append(w("prime"))

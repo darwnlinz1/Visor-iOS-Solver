@@ -1,16 +1,14 @@
 // OpenVision - SoundService.swift
-// Service for playing UI sound effects.
-//
-// The wake-word "I'm listening" chime plays via AVAudioPlayer on the app's active audio session,
-// so it follows the current route — crucially the glasses' Bluetooth (HFP) speaker when they're
-// connected. System sounds (AudioServicesPlaySystemSound) always go to the phone speaker, so with
-// the phone in a pocket you'd hear nothing on the glasses — which is why the chime was silent.
+// Plays UI sound effects exclusively through AVAudioPlayer on the active AVAudioSession (v4.0 A-07):
+// - Zero `AudioServicesPlaySystemSound` usage (eliminates phone-in-pocket speaker leaks for `thinking_loop.mp3`).
+// - Automatically rebuilds AVAudioPlayer instances on `AVAudioSession.mediaServicesWereResetNotification`.
+// - Provides multi-pulse warning haptics for ConnectionHealthCheckService and low-volume alerts.
 
-import AudioToolbox
 import AVFoundation
 import Foundation
+import UIKit
 
-/// Service for playing UI sound effects
+/// Service for playing route-aware UI sound effects and diagnostic warning haptics.
 @MainActor
 final class SoundService: ObservableObject {
     // MARK: - Singleton
@@ -19,19 +17,18 @@ final class SoundService: ObservableObject {
 
     // MARK: - Players
 
-    /// AVAudioPlayer so the wake-word chime routes to the active output (the glasses when connected).
+    /// Plays wake-word chime on the active audio route (glasses when connected).
     private var wakeWordPlayer: AVAudioPlayer?
-
-    // MARK: - System Sound IDs
-
-    private var wakeWordSoundID: SystemSoundID = 0
-    private var thinkingSoundID: SystemSoundID = 0
+    /// Plays thinking cue on the active audio route (NO `AudioServicesPlaySystemSound` pocket leak!).
+    private var thinkingPlayer: AVAudioPlayer?
 
     // MARK: - State
 
     @Published var isPlayingThinkingSound: Bool = false
     private var thinkingTimer: Timer?
     private var hasSetupSounds = false
+    private var mediaResetObserver: NSObjectProtocol?
+    private var hapticPulseTask: Task<Void, Never>?
 
     // MARK: - Settings
 
@@ -42,36 +39,60 @@ final class SoundService: ObservableObject {
     // MARK: - Initialization
 
     private init() {
-        // Don't setup sounds here - do it lazily
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.rebuildPlayersAfterMediaReset()
+            }
+        }
     }
 
-    deinit {
-        if wakeWordSoundID != 0 {
-            AudioServicesDisposeSystemSoundID(wakeWordSoundID)
-        }
-        if thinkingSoundID != 0 {
-            AudioServicesDisposeSystemSoundID(thinkingSoundID)
-        }
-    }
-
-    // MARK: - Lazy Setup
+    // MARK: - Lazy Setup & Media Reset Recovery (A-07)
 
     private func ensureSoundsReady() {
         guard !hasSetupSounds else { return }
         hasSetupSounds = true
 
-        // Wake-word "listening" chime — via AVAudioPlayer so it follows the active route (glasses).
-        // Falls back to the older ding file if the new asset isn't present.
         let wakeURL = Bundle.main.url(forResource: "wake_activation", withExtension: "mp3")
             ?? Bundle.main.url(forResource: "wake_word_ding", withExtension: "mp3")
         if let wakeURL {
-            wakeWordPlayer = try? AVAudioPlayer(contentsOf: wakeURL)
-            wakeWordPlayer?.prepareToPlay()
+            do {
+                let player = try AVAudioPlayer(contentsOf: wakeURL)
+                player.prepareToPlay()
+                wakeWordPlayer = player
+            } catch {
+                AppLog.warning(.audio, "Failed to initialize wakeWordPlayer: \(error.localizedDescription)")
+            }
         }
 
-        // Thinking loop sound (stays a system sound — ambient, phone-side is fine)
-        if let url = Bundle.main.url(forResource: "thinking_loop", withExtension: "mp3") {
-            AudioServicesCreateSystemSoundID(url as CFURL, &thinkingSoundID)
+        if let thinkingURL = Bundle.main.url(forResource: "thinking_loop", withExtension: "mp3") {
+            do {
+                let player = try AVAudioPlayer(contentsOf: thinkingURL)
+                player.volume = 0.35
+                player.prepareToPlay()
+                thinkingPlayer = player
+            } catch {
+                AppLog.warning(.audio, "Failed to initialize thinkingPlayer: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Rebuilds all AVAudioPlayer instances after `mediaserverd` resets.
+    func rebuildPlayersAfterMediaReset() {
+        let wasThinking = isPlayingThinkingSound
+        wakeWordPlayer?.stop()
+        wakeWordPlayer = nil
+        thinkingPlayer?.stop()
+        thinkingPlayer = nil
+        hasSetupSounds = false
+        AppLog.warning(.audio, "Rebuilding SoundService AVAudioPlayers after mediaServicesWereReset")
+
+        if wasThinking && soundEnabled {
+            ensureSoundsReady()
+            playThinkingSoundOnce()
         }
     }
 
@@ -81,31 +102,22 @@ final class SoundService: ObservableObject {
         guard soundEnabled else { return }
         ensureSoundsReady()
 
-        // Play on the app's audio session so it routes to the glasses (HFP) when connected.
-        // The wake-word recognizer keeps a .playAndRecord session active, so the current output
-        // route is already correct — just restart the player from the top and play.
         if let player = wakeWordPlayer {
             player.currentTime = 0
             player.play()
-        } else if wakeWordSoundID != 0 {
-            AudioServicesPlaySystemSound(wakeWordSoundID)   // fallback
         }
     }
 
-    /// Play an alert chime for timers/alarms — via the app's active AVAudioPlayer session, so it's
-    /// audible even in silent mode and routes to the glasses. Notification sounds get suppressed while
-    /// our audio session is active, so we play our own. Unconditional (a timer must be heard).
+    /// Plays an alert chime for timers/alarms via AVAudioPlayer on the active route (audible in silent mode).
     func playAlert() {
         ensureSoundsReady()
         if let player = wakeWordPlayer {
             player.currentTime = 0
             player.play()
-        } else if wakeWordSoundID != 0 {
-            AudioServicesPlaySystemSound(wakeWordSoundID)
         }
     }
 
-    // MARK: - Thinking Sound
+    // MARK: - Thinking Sound (Active Route AVAudioPlayer Only)
 
     func startThinkingSound() {
         guard soundEnabled else { return }
@@ -114,10 +126,8 @@ final class SoundService: ObservableObject {
         ensureSoundsReady()
         isPlayingThinkingSound = true
 
-        // Play immediately
         playThinkingSoundOnce()
 
-        // Set up timer to repeat every 3 seconds
         thinkingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.playThinkingSoundOnce()
@@ -129,12 +139,33 @@ final class SoundService: ObservableObject {
         isPlayingThinkingSound = false
         thinkingTimer?.invalidate()
         thinkingTimer = nil
+        thinkingPlayer?.stop()
+        thinkingPlayer?.currentTime = 0
     }
 
     private func playThinkingSoundOnce() {
         guard isPlayingThinkingSound else { return }
-        if thinkingSoundID != 0 {
-            AudioServicesPlaySystemSound(thinkingSoundID)
+        guard let player = thinkingPlayer else { return }
+        player.currentTime = 0
+        player.play()
+    }
+
+    // MARK: - Diagnostic Warning Haptics
+
+    /// Triggers a distinct multi-pulse tactile alert (default 3 pulses) when audio is silent or volume is near 0%.
+    func playWarningHapticPulse(count: Int = 3) {
+        let pulses = max(1, min(count, 6))
+        hapticPulseTask?.cancel()
+        hapticPulseTask = Task { @MainActor in
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            for index in 0..<pulses {
+                guard !Task.isCancelled else { return }
+                generator.notificationOccurred(.warning)
+                if index + 1 < pulses {
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                }
+            }
         }
     }
 }

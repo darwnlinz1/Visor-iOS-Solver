@@ -1,6 +1,6 @@
 // OpenVision - PlaybackBar.swift
-// Floating reading playback controls (PLAN.md §4.5, T6.1): prev, play/pause, next, repeat,
-// live speed cycle (0.5x..1.5x), dictation toggle ("Đọc chép"), and stop.
+// Floating Liquid Glass reading playback controls (prev, True Bookmark play/pause, next, repeat,
+// slow-explicit 0.7x, live speed cycle 0.5x..1.5x, dictation toggle "Đọc chép", and stop).
 
 import SwiftUI
 
@@ -57,7 +57,7 @@ struct PlaybackBar: View {
                             Text("Đọc chép")
                                 .font(Theme.Typography.badge)
                         }
-                        .foregroundColor(settingsManager.settings.dictationMode ? .black.opacity(0.9) : Theme.textSecondary)
+                        .foregroundColor(settingsManager.settings.dictationMode ? Theme.ctaForeground : Theme.textSecondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
@@ -88,8 +88,8 @@ struct PlaybackBar: View {
                 } label: {
                     Image(systemName: primaryPlayIcon)
                         .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(.black.opacity(0.92))
-                        .frame(width: 42, height: 36)
+                        .foregroundColor(Theme.ctaForeground)
+                        .frame(width: 44, height: 36)
                         .background(Capsule().fill(Theme.buttonGradient))
                 }
                 .buttonStyle(.plain)
@@ -105,6 +105,13 @@ struct PlaybackBar: View {
                     engine.repeatCurrent()
                 }
 
+                if showsDictationToggle {
+                    controlButton(icon: "tortoise.fill", label: "Đọc chậm rõ ngoặc 0.7x", tint: Theme.accentBright) {
+                        HapticFeedback.light()
+                        engine.repeatSlowExplicit(rateMultiplier: 0.70)
+                    }
+                }
+
                 Spacer()
 
                 if engine.state == .waitingForNext {
@@ -114,7 +121,7 @@ struct PlaybackBar: View {
                     } label: {
                         Text("Dòng tiếp")
                             .font(Theme.Typography.badge)
-                            .foregroundColor(.black.opacity(0.9))
+                            .foregroundColor(Theme.ctaForeground)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(Capsule().fill(Theme.buttonGradient))
@@ -131,15 +138,7 @@ struct PlaybackBar: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                .fill(Theme.bgElevated.opacity(0.96))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .stroke(Theme.accent.opacity(0.32), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
-        )
+        .liquidGlassCard(cornerRadius: Theme.Radius.card, style: .chrome)
     }
 
     private func controlButton(icon: String, label: String, tint: Color = Theme.textPrimary, action: @escaping () -> Void) -> some View {
@@ -148,7 +147,7 @@ struct PlaybackBar: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(tint)
                 .frame(width: 34, height: 34)
-                .background(Circle().fill(Color.white.opacity(0.07)))
+                .background(Circle().fill(Color.white.opacity(0.08)))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -165,8 +164,8 @@ struct PlaybackBar: View {
 
     private var primaryPlayLabel: String {
         switch engine.state {
-        case .reading: return "Tạm dừng đọc"
-        case .paused: return "Tiếp tục đọc"
+        case .reading: return "Tạm dừng đọc (lưu vị trí)"
+        case .paused: return "Tiếp tục đọc đúng chỗ dừng"
         case .waitingForNext: return "Đọc dòng tiếp"
         case .finished, .idle: return "Đọc lại từ đầu"
         }
@@ -176,7 +175,7 @@ struct PlaybackBar: View {
         switch engine.state {
         case .idle: return "Đã dừng"
         case .reading: return "Đang đọc"
-        case .paused: return "Tạm dừng"
+        case .paused: return engine.bookmark != nil ? "Tạm dừng (đã đánh dấu)" : "Tạm dừng"
         case .waitingForNext: return "Chờ \"tiếp\""
         case .finished: return "Đã đọc xong"
         }
